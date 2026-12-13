@@ -1,0 +1,10 @@
+from facelab import *
+app=QApplication([])
+win=Window()
+win.attach(Project(PROJECTS/'20261214-001250-a3cbc'))
+win.resize(1160,840)
+win.show()
+app.processEvents()
+assert win.zoom.isChecked() and win.focusBtn.isEnabled()
+win.grab().save(str(WORK/'eye_zoom.png'))
+print(win.minimumSizeHint())

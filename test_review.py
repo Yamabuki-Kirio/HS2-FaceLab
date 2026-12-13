@@ -1,0 +1,16 @@
+from facelab import *
+app=QApplication([])
+win=Window()
+win.attach(Project(PROJECTS/'20261213-234626-b6128'))
+win.resize(1000,670)
+win.show()
+app.processEvents()
+print(win.size(),win.minimumSizeHint())
+win.grab().save(str(WORK/'compact.png'))
+dialog=Review(win,win.p)
+dialog.show()
+app.processEvents()
+print(dialog.size(),dialog.choice.count())
+dialog.grab().save(str(WORK/'comparison.png'))
+dialog.pick.setCurrentIndex(1)
+assert dialog.pics.count()>=3

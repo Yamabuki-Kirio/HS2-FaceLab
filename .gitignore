@@ -1,0 +1,18 @@
+# Local runtime data, user photos, character cards, and generated previews
+workspace/
+backup/
+vendor/
+build/
+
+# Compiled binaries and caches
+__pycache__/
+*.py[cod]
+*.exe
+*.dll
+*.pdb
+
+# Temp and OS files
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

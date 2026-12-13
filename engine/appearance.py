@@ -1,0 +1,272 @@
+"""Stage 1.5: Live HS2 appearance/makeup API, photo color sampling, closed-loop color calibration, & whitelist."""
+import json
+from pathlib import Path
+import cv2
+import numpy as np
+from tools.client import ROOT, WORK, request
+from .vision import detectors, image
+
+WHITELIST_PATH = ROOT / 'models' / 'realistic_assets.json'
+
+DEFAULT_WHITELIST = {
+    'eyebrowId': [6, 0, 1, 2, 3, 4, 5, 7, 8],
+    'eyelashesId': [6, 0, 1, 2, 3, 4, 5, 7],
+    'pupilId': [23, 0, 2, 3, 5, 7, 8, 25],
+    'hlId': [6, 13, 0, 1, 2, 3, 4, 5],
+    'lipId': [4, 0, 1, 2, 3, 5, 6],
+    'cheekId': [0, 1, 2, 3, 4],
+    'eyeshadowId': [0, 1, 2, 5, 24],
+}
+
+
+def load_whitelist():
+    if WHITELIST_PATH.exists():
+        raw = json.loads(WHITELIST_PATH.read_text(encoding='utf8'))
+        return {k: [x['id'] for x in v] for k, v in raw.items() if v}
+    return dict(DEFAULT_WHITELIST)
+
+
+def _parse_kv(text):
+    out = {}
+    for line in text.splitlines():
+        if '=' in line:
+            k, v = line.split('=', 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def _fmt_val(v):
+    if isinstance(v, (list, tuple, np.ndarray)):
+        return ','.join(f'{float(x):.6g}' for x in v)
+    if isinstance(v, float):
+        return f'{v:.6g}'
+    return str(v)
+
+
+def read_appear():
+    fn = request('appearread')
+    raw = _parse_kv((WORK / fn).read_text(encoding='utf8'))
+    out = {}
+    for k, v in raw.items():
+        if ',' in v:
+            out[k] = [float(x) for x in v.split(',')]
+        elif k.endswith('Id'):
+            out[k] = int(float(v))
+        else:
+            out[k] = float(v)
+    return out
+
+
+def set_appear(updates):
+    lines = [f'{k}={_fmt_val(v)}' for k, v in updates.items()]
+    (WORK / 'appear_req.txt').write_text('\n'.join(lines), encoding='utf8')
+    fn = request('appearset', 'appear_req')
+    raw = _parse_kv((WORK / fn).read_text(encoding='utf8'))
+    out = {}
+    for k, v in raw.items():
+        if ',' in v:
+            out[k] = [float(x) for x in v.split(',')]
+        elif k.endswith('Id'):
+            out[k] = int(float(v))
+        else:
+            out[k] = float(v)
+    return out
+
+
+def _poly_pixels(rgb, pts, indices, min_luma=0.0, max_luma=255.0):
+    poly = np.round(pts[indices]).astype(np.int32)
+    x0, y0 = max(0, int(poly[:, 0].min())), max(0, int(poly[:, 1].min()))
+    x1, y1 = min(rgb.shape[1], int(poly[:, 0].max()) + 1), min(rgb.shape[0], int(poly[:, 1].max()) + 1)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    mask = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+    cv2.fillPoly(mask, [poly - np.array([x0, y0])], 1)
+    patch = rgb[y0:y1, x0:x1][mask > 0]
+    if len(patch) == 0:
+        return None
+    luma = patch @ np.array([0.299, 0.587, 0.114])
+    keep = patch[(luma >= min_luma) & (luma <= max_luma)]
+    return keep if len(keep) >= 8 else patch
+
+
+def sample_photo_colors(rgb):
+    """Sample robust median RGB for cheek skin, lips, eyebrows, and iris ring."""
+    res = detectors()[1].process(rgb).multi_face_landmarks or []
+    if len(res) != 1:
+        raise ValueError('无法采样五官肤色')
+    pts = np.array([(pt.x * rgb.shape[1], pt.y * rgb.shape[0]) for pt in res[0].landmark], dtype=np.float32)
+
+    # Cheek skin (both sides, exclude dark hair strands)
+    c_l = _poly_pixels(rgb, pts, [117, 118, 101, 205, 187, 123], min_luma=70.0, max_luma=248.0)
+    c_r = _poly_pixels(rgb, pts, [346, 347, 330, 425, 411, 352], min_luma=70.0, max_luma=248.0)
+    cheeks = np.vstack([x for x in (c_l, c_r) if x is not None])
+    cheek_rgb = np.median(cheeks, axis=0)
+
+    # Lip color
+    lip_px = _poly_pixels(rgb, pts, [61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146], min_luma=45.0, max_luma=242.0)
+    lip_rgb = np.median(lip_px, axis=0) if lip_px is not None else cheek_rgb * np.array([0.92, 0.72, 0.72])
+
+    # Eyebrow color (darkest 35% of brow region to avoid skin bleed)
+    b_l = _poly_pixels(rgb, pts, [55, 65, 52, 53, 46, 70, 63, 105, 66, 107])
+    b_r = _poly_pixels(rgb, pts, [285, 295, 282, 283, 276, 300, 293, 334, 296, 336])
+    brows = np.vstack([x for x in (b_l, b_r) if x is not None])
+    bluma = brows @ np.array([0.299, 0.587, 0.114])
+    brow_dark = brows[bluma <= np.percentile(bluma, 35)]
+    brow_rgb = np.median(brow_dark, axis=0)
+
+    # Iris ring (exclude pupil center & specular highlight)
+    iris_px = []
+    for c_idx, e1, e2 in ((468, 469, 471), (473, 474, 476)):
+        cx, cy = pts[c_idx]
+        rad = max(3.0, 0.5 * float(np.linalg.norm(pts[e1] - pts[e2])))
+        x0, x1 = max(0, int(cx - rad)), min(rgb.shape[1], int(cx + rad) + 1)
+        y0, y1 = max(0, int(cy - rad)), min(rgb.shape[0], int(cy + rad) + 1)
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        rr = np.hypot(xx - cx, yy - cy)
+        ring = rgb[y0:y1, x0:x1][(rr >= 0.35 * rad) & (rr <= 0.82 * rad)]
+        if len(ring):
+            iris_px.append(ring)
+    iris_all = np.vstack(iris_px)
+    iluma = iris_all @ np.array([0.299, 0.587, 0.114])
+    lo_t, hi_t = np.percentile(iluma, 25), np.percentile(iluma, 82)
+    iris_mid = iris_all[(iluma >= lo_t) & (iluma <= hi_t)]
+    iris_rgb = np.median(iris_mid if len(iris_mid) else iris_all, axis=0)
+
+    return dict(
+        cheek=cheek_rgb.astype(np.float32),
+        lip=lip_rgb.astype(np.float32),
+        brow=brow_rgb.astype(np.float32),
+        iris=iris_rgb.astype(np.float32),
+    )
+
+
+def calibrate_appearance(target_rgb, render_fn, apply_hair=None):
+    """Clean artifacts (mole/heavy shadow) and run 3 closed-loop HS2 appearance color iterations."""
+    tcol = sample_photo_colors(target_rgb)
+    # Match target photo's real warm golden-ivory skin brightness (without blowing out highlights)
+    t_cheek_luma = float(tcol['cheek'] @ np.array([0.299, 0.587, 0.114]))
+    goal_cheek = tcol['cheek'] * min(1.0, 198.0 / max(t_cheek_luma, 1.0))
+    # Compute target lip-to-cheek and brow-to-cheek ratios (invariant across exposure)
+    lip_ratio = tcol['lip'] / np.maximum(tcol['cheek'], 20.0)
+    brow_ratio = tcol['brow'] / np.maximum(tcol['cheek'], 20.0)
+
+    cur = read_appear()
+    # True warm East Asian ivory-golden skin (remove tight chalk-white clamp)
+    cheek_warm = np.clip(goal_cheek / 255.0, 0.55, 1.0)
+    cw_mean = float(cheek_warm.mean())
+    cheek_warm = np.clip(cheek_warm, max(0.55, cw_mean - 0.16), min(1.0, cw_mean + 0.16))
+
+    iris_norm = np.clip(tcol['iris'] / 255.0, 0.04, 0.65)
+    pupil_init = np.clip(iris_norm * 0.90 + np.array([0.04, 0.02, 0.01]), 0.14, 0.32)
+    lip_init = np.clip(cheek_warm * lip_ratio * 1.02, 0.25, 0.95)
+    brow_init = np.clip(brow_ratio * 0.18, 0.03, 0.14)
+
+    init_upd = dict(
+        moleId=0,
+        detailId=14,
+        detailPower=0.45,
+        eyeshadowId=0,
+        eyeshadowColor=[0.48, 0.35, 0.34, 0.0],
+        eyeshadowGloss=0.0,
+        cheekId=0,
+        cheekColor=[0.88, 0.55, 0.52, 0.0],
+        cheekGloss=0.0,
+        skinColor=[float(cheek_warm[0]), float(cheek_warm[1]), float(cheek_warm[2]), 1.0],
+        lipId=4,
+        lipColor=[float(lip_init[0]), float(lip_init[1]), float(lip_init[2]), 0.56],
+        lipGloss=0.40,
+        eyebrowId=9,
+        eyebrowColor=[float(brow_init[0]), float(brow_init[1]), float(brow_init[2]), 0.95],
+        eyelashesId=0,
+        eyelashesColor=[0.04, 0.03, 0.03, 0.98],
+        pupilId=23,
+        pupilColor=[float(pupil_init[0]), float(pupil_init[1]), float(pupil_init[2]), 1.0],
+        blackId=0,
+        blackColor=[0.04, 0.03, 0.03, 1.0],
+        blackW=0.58,
+        blackH=0.58,
+        hlId=6,
+        hlColor=[1.0, 1.0, 1.0, 0.96],
+        whiteColor=[0.93, 0.93, 0.93, 1.0],
+        whiteShadowScale=0.40,
+    )
+    try:
+        from .face_metrics import dense_features
+        df = dense_features(target_rgb)
+        iris_ratio = float(df[9])  # iris_diam / eye_width (~0.45 in target)
+        pw = float(np.clip(0.62 + (iris_ratio - 0.45) * 0.70, 0.56, 0.68))
+        init_upd['pupilW'] = pw
+        init_upd['pupilH'] = pw * 0.96
+    except Exception:
+        pass
+    if apply_hair:
+        init_upd.update(apply_hair)
+    cur = set_appear(init_upd)
+
+    # 3 closed-loop in-game color feedback iterations
+    for _ in range(3):
+        p = render_fn()
+        r_rgb = image(p)
+        try:
+            rcol = sample_photo_colors(r_rgb)
+        except ValueError:
+            break
+
+        upd = {}
+        # 1. Skin color feedback (wide natural warm spread so golden-ivory skin never washes pale)
+        sc = np.array(cur['skinColor'][:3], dtype=np.float32)
+        gain_skin = np.clip(goal_cheek / np.maximum(rcol['cheek'], 20.0), 0.78, 1.25)
+        sc_new = np.clip(sc * (0.62 * gain_skin + 0.38), 0.55, 1.0)
+        sc_mean = float(sc_new.mean())
+        sc_new = np.clip(sc_new, max(0.55, sc_mean - 0.16), min(1.0, sc_mean + 0.16))
+        upd['skinColor'] = [float(sc_new[0]), float(sc_new[1]), float(sc_new[2]), 1.0]
+
+        # 2. Lip color feedback relative to rendered cheek
+        desired_lip = rcol['cheek'] * lip_ratio
+        lc = np.array(cur['lipColor'][:3], dtype=np.float32)
+        gain_lip = np.clip(desired_lip / np.maximum(rcol['lip'], 20.0), 0.75, 1.32)
+        lc_new = np.clip(lc * (0.62 * gain_lip + 0.38), 0.18, 0.95)
+        upd['lipColor'] = [float(lc_new[0]), float(lc_new[1]), float(lc_new[2]), float(cur['lipColor'][3])]
+
+        # 3. Iris color feedback (rich dark chocolate-brown iris)
+        ic = np.array(cur['pupilColor'][:3], dtype=np.float32)
+        goal_iris = np.clip(tcol['iris'] * 0.82, 22.0, 74.0)
+        gain_iris = np.clip(goal_iris / np.maximum(rcol['iris'], 12.0), 0.72, 1.35)
+        ic_new = np.clip(ic * (0.58 * gain_iris + 0.42), 0.14, 0.32)
+        upd['pupilColor'] = [float(ic_new[0]), float(ic_new[1]), float(ic_new[2]), 1.0]
+
+        # 4. Eyebrow color feedback (rich dark charcoal-brown matching East Asian black hair)
+        bc = np.array(cur['eyebrowColor'][:3], dtype=np.float32)
+        desired_brow = np.clip(rcol['cheek'] * brow_ratio * 0.65, 14.0, 56.0)
+        gain_brow = np.clip(desired_brow / np.maximum(rcol['brow'], 15.0), 0.70, 1.25)
+        bc_new = np.clip(bc * (0.55 * gain_brow + 0.45), 0.03, 0.11)
+        upd['eyebrowColor'] = [float(bc_new[0]), float(bc_new[1]), float(bc_new[2]), 0.98]
+
+        cur = set_appear(upd)
+    return cur, tcol
+
+
+def makeup_proposals(cur, whitelist=None, rng=None):
+    """Generate 8 realistic makeup/iris/brow/lash combinations for the 9-grid."""
+    wl = whitelist or load_whitelist()
+    rng = rng or np.random.default_rng()
+
+    def pick(key, cur_val):
+        pool = [x for x in wl.get(key, [cur_val])[:12] if x != cur_val]
+        return int(rng.choice(pool)) if pool else int(cur_val)
+
+    lc = list(cur['lipColor'])
+    pc = list(cur['pupilColor'])
+    bc = list(cur['eyebrowColor'])
+
+    variants = [
+        ('自然眉睫', dict(eyebrowId=pick('eyebrowId', cur['eyebrowId']), eyelashesId=pick('eyelashesId', cur['eyelashesId']))),
+        ('清透瞳孔', dict(pupilId=pick('pupilId', cur['pupilId']), blackW=0.52, blackH=0.52, hlColor=[1.0, 1.0, 1.0, 0.96])),
+        ('暖棕瞳韵', dict(pupilId=pick('pupilId', cur['pupilId']), pupilColor=[min(0.68, pc[0] * 1.25), min(0.55, pc[1] * 1.2), min(0.48, pc[2] * 1.15), 1.0], blackW=0.56, blackH=0.56)),
+        ('水润唇彩', dict(lipId=pick('lipId', cur['lipId']), lipGloss=0.85, lipColor=[lc[0], lc[1], lc[2], min(0.85, lc[3] + 0.12)])),
+        ('雾面柔唇', dict(lipId=pick('lipId', cur['lipId']), lipGloss=0.25, lipColor=[lc[0], lc[1] * 0.96, lc[2] * 0.96, max(0.38, lc[3] - 0.12)])),
+        ('明眸高光', dict(hlId=pick('hlId', cur['hlId']), hlColor=[1.0, 1.0, 1.0, 0.98], whiteShadowScale=0.35)),
+        ('柔眉淡妆', dict(eyebrowId=pick('eyebrowId', cur['eyebrowId']), eyebrowColor=[min(0.38, bc[0] * 1.25), min(0.35, bc[1] * 1.25), min(0.32, bc[2] * 1.25), 1.0], cheekColor=[0.90, 0.56, 0.54, 0.30])),
+        ('综合妆容', dict(eyebrowId=pick('eyebrowId', cur['eyebrowId']), eyelashesId=pick('eyelashesId', cur['eyelashesId']), pupilId=pick('pupilId', cur['pupilId']), hlId=pick('hlId', cur['hlId']), lipId=pick('lipId', cur['lipId']))),
+    ]
+    return variants

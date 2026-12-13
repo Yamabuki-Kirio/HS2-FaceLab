@@ -1,0 +1,15 @@
+from facelab import *
+app=QApplication([])
+win=Window()
+win.attach(Project(PROJECTS/'20261213-234626-b6128'))
+win.show()
+app.processEvents()
+win.tiles[0].click()
+assert win.next.isEnabled() and not win.out.isEnabled()
+win.tiles[0].click()
+win.jump(1)
+assert win.out.isEnabled()
+win.grab().save(str(WORK/'ui-test.png'))
+win.previous()
+assert win.history.currentIndex()==0
+print('OK')

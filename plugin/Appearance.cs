@@ -1,0 +1,293 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+using AIChara;
+using KKABMX.Core;
+using UnityEngine;
+
+public sealed partial class FaceLab {
+    static readonly string[] FdeBones = new string[] {
+        "cf_J_FaceLow_s", "cf_J_FaceUp_ty", "cf_J_FaceUp_tz",
+        "cf_J_Chin_rs", "cf_J_ChinLow", "cf_J_ChinTip_s",
+        "cf_J_CheekUp_L", "cf_J_CheekUp_R", "cf_J_CheekLow_L", "cf_J_CheekLow_R",
+        "cf_J_Eye_s_L", "cf_J_Eye_s_R",
+        "cf_J_Eye01_s_L", "cf_J_Eye01_s_R", "cf_J_Eye02_s_L", "cf_J_Eye02_s_R",
+        "cf_J_Eye03_s_L", "cf_J_Eye03_s_R", "cf_J_Eye04_s_L", "cf_J_Eye04_s_R",
+        "cf_J_NoseBase_trs", "cf_J_NoseBase_s", "cf_J_Nose_tip", "cf_J_NoseBridge_t",
+        "cf_J_MouthBase_tr", "cf_J_MouthMove", "cf_J_Mouth_L", "cf_J_Mouth_R",
+        "cf_J_Mouthup", "cf_J_MouthLow",
+    };
+
+    static string SafeFile(string name, string ext) {
+        if (!Regex.IsMatch(name, @"^[a-zA-Z0-9_-]{1,64}$")) throw new ArgumentException("bad name: " + name);
+        return name + ext;
+    }
+
+    static string FmtColor(Color c) {
+        return string.Format(Inv, "{0:R},{1:R},{2:R},{3:R}", c.r, c.g, c.b, c.a);
+    }
+
+    static Color ParseColor(string s) {
+        var p = s.Split(',');
+        return new Color(float.Parse(p[0], Inv), float.Parse(p[1], Inv), float.Parse(p[2], Inv), p.Length > 3 ? float.Parse(p[3], Inv) : 1f);
+    }
+
+    static string FmtVec4(Vector4 v) {
+        return string.Format(Inv, "{0:R},{1:R},{2:R},{3:R}", v.x, v.y, v.z, v.w);
+    }
+
+    static Vector4 ParseVec4(string s) {
+        var p = s.Split(',');
+        return new Vector4(float.Parse(p[0], Inv), float.Parse(p[1], Inv), float.Parse(p[2], Inv), float.Parse(p[3], Inv));
+    }
+
+    string FaceAbmx(ChaControl c, string[] args) {
+        var bc = c.GetComponent<BoneController>();
+        if (!bc) throw new Exception("ABMX controller unavailable");
+        if (args.Length > 1) {
+            if (args[1] == "reset") {
+                foreach (string name in FdeBones) {
+                    var m = bc.GetModifier(name, BoneLocation.BodyTop);
+                    if (m == null) continue;
+                    var d = m.CoordinateModifiers[0];
+                    d.ScaleModifier = Vector3.one;
+                    d.LengthModifier = 1f;
+                    d.PositionModifier = Vector3.zero;
+                    d.RotationModifier = Vector3.zero;
+                    bc.NeedsFullRefresh = true;
+                }
+            } else {
+                string path = P(SafeFile(args[1], ".txt"));
+                foreach (string raw in File.ReadAllLines(path, Encoding.UTF8)) {
+                    string line = raw.Trim();
+                    if (line.Length == 0) continue;
+                    int sp = line.IndexOf(' ');
+                    if (sp <= 0) continue;
+                    string bname = line.Substring(0, sp);
+                    string[] vs = line.Substring(sp + 1).Split(',');
+                    if (vs.Length != 10) throw new ArgumentException("bone vals " + bname);
+                    float[] f = Array.ConvertAll(vs, x => float.Parse(x, Inv));
+                    bool isDef = f[0] == 1f && f[1] == 1f && f[2] == 1f && f[3] == 1f &&
+                                 f[4] == 0f && f[5] == 0f && f[6] == 0f && f[7] == 0f && f[8] == 0f && f[9] == 0f;
+                    var m = bc.GetModifier(bname, BoneLocation.BodyTop);
+                    if (m == null && isDef) continue;
+                    if (m == null) m = bc.GetOrAddModifier(bname, BoneLocation.BodyTop);
+                    var d = m.CoordinateModifiers[0];
+                    d.ScaleModifier = new Vector3(f[0], f[1], f[2]);
+                    d.LengthModifier = f[3];
+                    d.PositionModifier = new Vector3(f[4], f[5], f[6]);
+                    d.RotationModifier = new Vector3(f[7], f[8], f[9]);
+                    bc.NeedsFullRefresh = true;
+                }
+            }
+        }
+        var sb = new StringBuilder();
+        foreach (string name in FdeBones) {
+            var m = bc.GetModifier(name, BoneLocation.BodyTop);
+            if (m == null) {
+                sb.AppendLine(name + " 1,1,1,1,0,0,0,0,0,0");
+            } else {
+                var d = m.CoordinateModifiers[0];
+                sb.AppendLine(string.Format(
+                    Inv,
+                    "{0} {1:R},{2:R},{3:R},{4:R},{5:R},{6:R},{7:R},{8:R},{9:R},{10:R}",
+                    name,
+                    d.ScaleModifier.x, d.ScaleModifier.y, d.ScaleModifier.z,
+                    d.LengthModifier,
+                    d.PositionModifier.x, d.PositionModifier.y, d.PositionModifier.z,
+                    d.RotationModifier.x, d.RotationModifier.y, d.RotationModifier.z
+                ));
+            }
+        }
+        Write("faceabmx_out.txt", sb.ToString());
+        return "faceabmx_out.txt";
+    }
+
+    string Catalog(ChaControl c, string[] args) {
+        int catNo = int.Parse(args[1], Inv);
+        var dict = c.lstCtrl.GetCategoryInfo((ChaListDefine.CategoryNo)catNo);
+        var sb = new StringBuilder();
+        if (dict != null) {
+            foreach (var kv in dict) {
+                sb.AppendLine(kv.Key.ToString(Inv) + "\t" + (kv.Value != null ? kv.Value.Name : ""));
+            }
+        }
+        string fname = "catalog_" + catNo.ToString(Inv) + ".txt";
+        Write(fname, sb.ToString());
+        return fname;
+    }
+
+    string AppearRead(ChaControl c) {
+        var f = c.fileFace;
+        var b = c.fileBody;
+        var m = f.makeup;
+        var p0 = f.pupil[0];
+        var hp = c.fileHair.parts;
+        var sb = new StringBuilder();
+        sb.AppendLine("headId=" + f.headId.ToString(Inv));
+        sb.AppendLine("skinId=" + f.skinId.ToString(Inv));
+        sb.AppendLine("detailId=" + f.detailId.ToString(Inv));
+        sb.AppendLine("detailPower=" + f.detailPower.ToString("R", Inv));
+        sb.AppendLine("skinColor=" + FmtColor(b.skinColor));
+        sb.AppendLine("eyebrowId=" + f.eyebrowId.ToString(Inv));
+        sb.AppendLine("eyebrowColor=" + FmtColor(f.eyebrowColor));
+        sb.AppendLine("eyebrowLayout=" + FmtVec4(f.eyebrowLayout));
+        sb.AppendLine("eyebrowTilt=" + f.eyebrowTilt.ToString("R", Inv));
+        sb.AppendLine("eyelashesId=" + f.eyelashesId.ToString(Inv));
+        sb.AppendLine("eyelashesColor=" + FmtColor(f.eyelashesColor));
+        sb.AppendLine("pupilId=" + p0.pupilId.ToString(Inv));
+        sb.AppendLine("pupilColor=" + FmtColor(p0.pupilColor));
+        sb.AppendLine("pupilW=" + p0.pupilW.ToString("R", Inv));
+        sb.AppendLine("pupilH=" + p0.pupilH.ToString("R", Inv));
+        sb.AppendLine("pupilY=" + f.pupilY.ToString("R", Inv));
+        sb.AppendLine("pupilEmission=" + p0.pupilEmission.ToString("R", Inv));
+        sb.AppendLine("whiteColor=" + FmtColor(p0.whiteColor));
+        sb.AppendLine("blackId=" + p0.blackId.ToString(Inv));
+        sb.AppendLine("blackColor=" + FmtColor(p0.blackColor));
+        sb.AppendLine("blackW=" + p0.blackW.ToString("R", Inv));
+        sb.AppendLine("blackH=" + p0.blackH.ToString("R", Inv));
+        sb.AppendLine("whiteShadowScale=" + f.whiteShadowScale.ToString("R", Inv));
+        sb.AppendLine("hlId=" + f.hlId.ToString(Inv));
+        sb.AppendLine("hlColor=" + FmtColor(f.hlColor));
+        sb.AppendLine("hlLayout=" + FmtVec4(f.hlLayout));
+        sb.AppendLine("hlTilt=" + f.hlTilt.ToString("R", Inv));
+        sb.AppendLine("moleId=" + f.moleId.ToString(Inv));
+        sb.AppendLine("moleColor=" + FmtColor(f.moleColor));
+        sb.AppendLine("moleLayout=" + FmtVec4(f.moleLayout));
+        sb.AppendLine("eyeshadowId=" + m.eyeshadowId.ToString(Inv));
+        sb.AppendLine("eyeshadowColor=" + FmtColor(m.eyeshadowColor));
+        sb.AppendLine("eyeshadowGloss=" + m.eyeshadowGloss.ToString("R", Inv));
+        sb.AppendLine("cheekId=" + m.cheekId.ToString(Inv));
+        sb.AppendLine("cheekColor=" + FmtColor(m.cheekColor));
+        sb.AppendLine("cheekGloss=" + m.cheekGloss.ToString("R", Inv));
+        sb.AppendLine("lipId=" + m.lipId.ToString(Inv));
+        sb.AppendLine("lipColor=" + FmtColor(m.lipColor));
+        sb.AppendLine("lipGloss=" + m.lipGloss.ToString("R", Inv));
+        sb.AppendLine("hairBackId=" + hp[0].id.ToString(Inv));
+        sb.AppendLine("hairFrontId=" + hp[1].id.ToString(Inv));
+        sb.AppendLine("hairSideId=" + hp[2].id.ToString(Inv));
+        sb.AppendLine("hairColor=" + FmtColor(hp[0].baseColor));
+        Write("appear_out.txt", sb.ToString());
+        return "appear_out.txt";
+    }
+
+    string AppearSet(ChaControl c, string[] args) {
+        string path = P(SafeFile(args[1], ".txt"));
+        var kv = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (string raw in File.ReadAllLines(path, Encoding.UTF8)) {
+            string line = raw.Trim();
+            if (line.Length == 0) continue;
+            int eq = line.IndexOf('=');
+            if (eq <= 0) continue;
+            kv[line.Substring(0, eq).Trim()] = line.Substring(eq + 1).Trim();
+        }
+        var f = c.fileFace;
+        var b = c.fileBody;
+        var m = f.makeup;
+        bool texBase = false, texShadow = false, texCheek = false, texLip = false, texMole = false;
+        bool colBase = false, colShadow = false, colCheek = false, colLip = false, colMole = false;
+        bool glossShadow = false, glossCheek = false, glossLip = false;
+        bool layMole = false;
+        bool bodySkinCol = false;
+
+        string val;
+        if (kv.TryGetValue("skinId", out val)) { int v = int.Parse(val, Inv); if (f.skinId != v) { f.skinId = v; texBase = true; } }
+        if (kv.TryGetValue("detailId", out val)) { int v = int.Parse(val, Inv); if (f.detailId != v) { f.detailId = v; c.ChangeFaceDetailKind(); } }
+        if (kv.TryGetValue("detailPower", out val)) { f.detailPower = float.Parse(val, Inv); c.ChangeFaceDetailPower(); }
+        if (kv.TryGetValue("skinColor", out val)) { b.skinColor = ParseColor(val); colBase = true; bodySkinCol = true; }
+
+        if (kv.TryGetValue("eyebrowId", out val)) { int v = int.Parse(val, Inv); if (f.eyebrowId != v) { f.eyebrowId = v; c.ChangeEyebrowKind(); } }
+        if (kv.TryGetValue("eyebrowColor", out val)) { f.eyebrowColor = ParseColor(val); c.ChangeEyebrowColor(); }
+        if (kv.TryGetValue("eyebrowLayout", out val)) { f.eyebrowLayout = ParseVec4(val); c.ChangeEyebrowLayout(); }
+        if (kv.TryGetValue("eyebrowTilt", out val)) { f.eyebrowTilt = float.Parse(val, Inv); c.ChangeEyebrowTilt(); }
+
+        if (kv.TryGetValue("eyelashesId", out val)) { int v = int.Parse(val, Inv); if (f.eyelashesId != v) { f.eyelashesId = v; c.ChangeEyelashesKind(); } }
+        if (kv.TryGetValue("eyelashesColor", out val)) { f.eyelashesColor = ParseColor(val); c.ChangeEyelashesColor(); }
+
+        bool eyeKindChg = false, eyeColChg = false, eyeWhChg = false;
+        bool blkKindChg = false, blkColChg = false, blkWhChg = false;
+        if (kv.TryGetValue("pupilId", out val)) { int v = int.Parse(val, Inv); for (int i = 0; i < 2; i++) f.pupil[i].pupilId = v; eyeKindChg = true; }
+        if (kv.TryGetValue("pupilColor", out val)) { Color col = ParseColor(val); for (int i = 0; i < 2; i++) f.pupil[i].pupilColor = col; eyeColChg = true; }
+        if (kv.TryGetValue("pupilW", out val)) { float v = float.Parse(val, Inv); for (int i = 0; i < 2; i++) f.pupil[i].pupilW = v; eyeWhChg = true; }
+        if (kv.TryGetValue("pupilH", out val)) { float v = float.Parse(val, Inv); for (int i = 0; i < 2; i++) f.pupil[i].pupilH = v; eyeWhChg = true; }
+        if (kv.TryGetValue("pupilY", out val)) { f.pupilY = float.Parse(val, Inv); c.ChangeEyesBasePosY(); }
+        if (kv.TryGetValue("pupilEmission", out val)) { float v = float.Parse(val, Inv); for (int i = 0; i < 2; i++) { f.pupil[i].pupilEmission = v; c.ChangeEyesEmission(i); } }
+        if (kv.TryGetValue("whiteColor", out val)) { Color col = ParseColor(val); for (int i = 0; i < 2; i++) f.pupil[i].whiteColor = col; eyeColChg = true; }
+        if (kv.TryGetValue("blackId", out val)) { int v = int.Parse(val, Inv); for (int i = 0; i < 2; i++) f.pupil[i].blackId = v; blkKindChg = true; }
+        if (kv.TryGetValue("blackColor", out val)) { Color col = ParseColor(val); for (int i = 0; i < 2; i++) f.pupil[i].blackColor = col; blkColChg = true; }
+        if (kv.TryGetValue("blackW", out val)) { float v = float.Parse(val, Inv); for (int i = 0; i < 2; i++) f.pupil[i].blackW = v; blkWhChg = true; }
+        if (kv.TryGetValue("blackH", out val)) { float v = float.Parse(val, Inv); for (int i = 0; i < 2; i++) f.pupil[i].blackH = v; blkWhChg = true; }
+        for (int i = 0; i < 2; i++) {
+            if (eyeKindChg) c.ChangeEyesKind(i);
+            if (eyeColChg) c.ChangeEyesColor(i);
+            if (eyeWhChg) c.ChangeEyesWH(i);
+            if (blkKindChg) c.ChangeBlackEyesKind(i);
+            if (blkColChg) c.ChangeBlackEyesColor(i);
+            if (blkWhChg) c.ChangeBlackEyesWH(i);
+        }
+        if (kv.TryGetValue("whiteShadowScale", out val)) { f.whiteShadowScale = float.Parse(val, Inv); c.ChangeEyesShadowRange(); }
+
+        if (kv.TryGetValue("hlId", out val)) { int v = int.Parse(val, Inv); if (f.hlId != v) { f.hlId = v; c.ChangeEyesHighlightKind(); } }
+        if (kv.TryGetValue("hlColor", out val)) { f.hlColor = ParseColor(val); c.ChangeEyesHighlightColor(); }
+        if (kv.TryGetValue("hlLayout", out val)) { f.hlLayout = ParseVec4(val); c.ChangeEyesHighlighLayout(); }
+        if (kv.TryGetValue("hlTilt", out val)) { f.hlTilt = float.Parse(val, Inv); c.ChangeEyesHighlighTilt(); }
+
+        if (kv.TryGetValue("moleId", out val)) { int v = int.Parse(val, Inv); if (f.moleId != v) { f.moleId = v; texMole = true; } }
+        if (kv.TryGetValue("moleColor", out val)) { f.moleColor = ParseColor(val); colMole = true; }
+        if (kv.TryGetValue("moleLayout", out val)) { f.moleLayout = ParseVec4(val); layMole = true; }
+
+        if (kv.TryGetValue("eyeshadowId", out val)) { int v = int.Parse(val, Inv); if (m.eyeshadowId != v) { m.eyeshadowId = v; texShadow = true; } }
+        if (kv.TryGetValue("eyeshadowColor", out val)) { m.eyeshadowColor = ParseColor(val); colShadow = true; }
+        if (kv.TryGetValue("eyeshadowGloss", out val)) { m.eyeshadowGloss = float.Parse(val, Inv); glossShadow = true; }
+
+        if (kv.TryGetValue("cheekId", out val)) { int v = int.Parse(val, Inv); if (m.cheekId != v) { m.cheekId = v; texCheek = true; } }
+        if (kv.TryGetValue("cheekColor", out val)) { m.cheekColor = ParseColor(val); colCheek = true; }
+        if (kv.TryGetValue("cheekGloss", out val)) { m.cheekGloss = float.Parse(val, Inv); glossCheek = true; }
+
+        if (kv.TryGetValue("lipId", out val)) { int v = int.Parse(val, Inv); if (m.lipId != v) { m.lipId = v; texLip = true; } }
+        if (kv.TryGetValue("lipColor", out val)) { m.lipColor = ParseColor(val); colLip = true; }
+        if (kv.TryGetValue("lipGloss", out val)) { m.lipGloss = float.Parse(val, Inv); glossLip = true; }
+
+        if (texBase || texShadow || texCheek || texLip || texMole)
+            c.AddUpdateCMFaceTexFlags(texBase, texShadow, false, false, texCheek, texLip, texMole);
+        if (colBase || colShadow || colCheek || colLip || colMole)
+            c.AddUpdateCMFaceColorFlags(colBase, colShadow, false, false, colCheek, colLip, colMole);
+        if (glossShadow || glossCheek || glossLip)
+            c.AddUpdateCMFaceGlossFlags(glossShadow, false, false, glossCheek, glossLip);
+        if (layMole)
+            c.AddUpdateCMFaceLayoutFlags(false, false, true);
+        if (texBase || texShadow || texCheek || texLip || texMole || colBase || colShadow || colCheek || colLip || colMole || glossShadow || glossCheek || glossLip || layMole)
+            c.CreateFaceTexture();
+        if (bodySkinCol) {
+            c.AddUpdateCMBodyColorFlags(true, false, false, false);
+            c.CreateBodyTexture();
+        }
+
+        bool hairChg = false;
+        string[] hairKeys = new string[] { "hairBackId", "hairFrontId", "hairSideId" };
+        for (int i = 0; i < 3; i++) {
+            if (kv.TryGetValue(hairKeys[i], out val)) {
+                int v = int.Parse(val, Inv);
+                if (c.fileHair.parts[i].id != v) {
+                    c.fileHair.parts[i].id = v;
+                    hairChg = true;
+                }
+            }
+        }
+        if (kv.TryGetValue("hairColor", out val)) {
+            Color hc = ParseColor(val);
+            for (int i = 0; i < c.fileHair.parts.Length; i++) {
+                c.CreateHairColor(i, hc);
+            }
+            if (!hairChg) {
+                for (int i = 0; i < c.fileHair.parts.Length; i++) c.ChangeSettingHairColor(i, true, true, true);
+            }
+        }
+        if (hairChg) {
+            c.Reload(true, true, false, true, true);
+        }
+        return AppearRead(c);
+    }
+}

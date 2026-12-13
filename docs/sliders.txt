@@ -1,0 +1,15 @@
+CvsF_ShapeCheek
+13=ssCheekLowY 14=ssCheekLowZ 15=ssCheekLowW 16=ssCheekUpY 17=ssCheekUpZ 18=ssCheekUpW
+CvsF_ShapeChin
+5=ssChinW 6=ssChinY 7=ssChinZ 8=ssChinRot 9=ssChinLowY 10=ssChinTipW 11=ssChinTipY 12=ssChinTipZ
+CvsF_ShapeEar
+54=ssEarSize 55=ssEarRotY 56=ssEarRotZ 57=ssEarUpForm 58=ssEarLowForm
+CvsF_ShapeEyebrow
+CvsF_ShapeEyes
+19=ssEyeY 20=ssEyeX 21=ssEyeZ 22=ssEyeW 23=ssEyeH 24=ssEyeRotZ 25=ssEyeRotY 26=ssEyeInX 27=ssEyeOutX 28=ssEyeInY 29=ssEyeOutY 30=ssEyelidForm01 31=ssEyelidForm02
+CvsF_ShapeMouth
+47=ssMouthY 48=ssMouthW 49=ssMouthH 50=ssMouthZ 51=ssMouthUpForm 52=ssMouthLowForm 53=ssMouthCornerForm
+CvsF_ShapeNose
+32=ssNoseAllY 33=ssNoseAllZ 34=ssNoseAllRotX 35=ssNoseAllW 36=ssNoseBridgeH 37=ssNoseBridgeW 38=ssNoseBridgeForm 39=ssNoseWingW 40=ssNoseWingY 41=ssNoseWingZ 42=ssNoseWingRotX 43=ssNoseWingRotZ 44=ssNoseH 45=ssNoseRotX 46=ssNoseSize
+CvsF_ShapeWhole
+0=ssFaceBaseW 1=ssFaceUpZ 2=ssFaceUpY 3=ssFaceLowZ 4=ssFaceLowW

@@ -1,0 +1,136 @@
+using BepInEx;
+using KKAPI.Maker;
+using AIChara;
+using UnityEngine;
+using System;
+using System.IO;
+using System.Text;
+using System.Globalization;
+using System.Reflection;
+
+[BepInPlugin("local.hs2.facelab","HS2 FaceLab","0.6.0")]
+[BepInProcess("HoneySelect2.exe")]
+public sealed partial class FaceLab : BaseUnityPlugin {
+    string root,previous;
+    float next,beat;
+    static readonly CultureInfo Inv=CultureInfo.InvariantCulture;
+    string P(string name){return Path.Combine(root,name);}
+    void Start() {
+        root=Path.GetFullPath(Path.Combine(Paths.GameRootPath,@"..\HS2-FaceLab\workspace"));
+        Directory.CreateDirectory(root);
+        Logger.LogInfo("FaceLab ready");
+    }
+    void Write(string name,string data){
+        string path=P(name);
+        File.WriteAllText(path+".tmp",data);
+        if(File.Exists(path))File.Delete(path);
+        File.Move(path+".tmp",path);
+    }
+    string Values(ChaControl c){
+        int n=c.fileFace.shapeValueFace.Length;
+        string[] values=new string[n];
+        for(int i=0;i<n;i++)values[i]=c.GetShapeFaceValue(i).ToString("R",Inv);
+        return string.Join(",",values);
+    }
+    void Update() {
+        if(Time.realtimeSinceStartup<next)return;
+        next=Time.realtimeSinceStartup+.10f;
+        try {
+            if(Time.realtimeSinceStartup>=beat){Write("heartbeat.txt","0.6.0");beat=Time.realtimeSinceStartup+1;}
+            var c=MakerAPI.InsideAndLoaded?MakerAPI.GetCharacterControl():null;
+            var t=c==null?FindObjectOfType<HS2.TitleScene>():null;
+            string state=UnityEngine.SceneManagement.SceneManager.GetActiveScene().name+"\n";
+            state+=c!=null?"Maker ready "+c.fileFace.shapeValueFace.Length+"\n"+Values(c):
+                (t!=null && t.enabled?"title ready":"waiting for Maker");
+            if(previous!=state){Write("probe.txt",state);previous=state;}
+            if(!File.Exists(P("request.txt")))return;
+            if((DateTime.UtcNow-File.GetLastWriteTimeUtc(P("request.txt"))).TotalSeconds>15){File.Delete(P("request.txt"));return;}
+            string[] args=File.ReadAllText(P("request.txt")).Trim().Split(' ');
+            File.Delete(P("request.txt"));
+            try{
+                string result;
+                if(args[0]=="maker" && t!=null && t.enabled){
+                    typeof(HS2.TitleScene).GetMethod("OnMakeFemale",BindingFlags.Public|BindingFlags.NonPublic|BindingFlags.Instance).Invoke(t,null);
+                    result="entering";
+                }else if(c!=null)result=Run(c,args);
+                else throw new InvalidOperationException(state);
+                Write("reply.txt","ok "+result);
+            }catch(Exception e){Write("reply.txt","error "+e);Logger.LogError(e);}
+        }catch(Exception e){Logger.LogError(e);next+=5;}
+    }
+    Action restore;
+    void Unlock(){if(restore!=null){var f=restore;restore=null;f();}var c=MakerAPI.InsideAndLoaded?MakerAPI.GetCharacterControl():null;if(c!=null)RestoreClothes(c);}
+    void OnDestroy(){Unlock();}
+    string Run(ChaControl c,string[] args){
+        switch(args[0]){
+            case "extras":return Extras(c,args);
+            case "faceabmx":return FaceAbmx(c,args);
+            case "catalog":return Catalog(c,args);
+            case "appearread":return AppearRead(c);
+            case "appearset":return AppearSet(c,args);
+            case "faceuv":return FaceUv(c,args);
+            case "faceoverlay":return FaceOverlay(c,args);
+            case "bodyread":return BodyValues(c);
+            case "bodyapply":return BodyApply(c,args);
+            case "bodyabmx":return BodyAbmx(c,args);
+            case "bodyclothes":return BodyClothes(c,args);
+            case "bodymeasure":return BodyMeasure(c);
+            case "bodycapture":return BodyCapture(c,args);
+            case "apply":
+                var vs=args[1].Split(',');
+                if(vs.Length!=c.fileFace.shapeValueFace.Length)throw new Exception("length");
+                float[] data=Array.ConvertAll(vs,x=>float.Parse(x,Inv));
+                for(int j=0;j<data.Length;j++)
+                    if(!(data[j]>=-1 && data[j]<=2) && data[j]!=c.GetShapeFaceValue(j))throw new ArgumentOutOfRangeException();
+                for(int j=0;j<data.Length;j++)
+                    if(data[j]!=c.GetShapeFaceValue(j)&&!c.SetShapeFaceValue(j,data[j]))throw new Exception("shape "+j);
+                c.UpdateShapeFace();
+                return Values(c);
+            case "pose":
+                var anim=c.animBody;
+                if(args[1]=="lock"){
+                    if(restore==null){
+                        float speed=anim.speed, mouth=c.GetMouthOpenMax(),eyes=c.GetEyesOpenMax();
+                        int look=c.GetLookEyesPtn(), neck=c.GetLookNeckPtn(), ep=c.GetEyesPtn(), mp=c.GetMouthPtn();
+                        bool blink=c.GetEyesBlinkFlag();
+                        restore=delegate{
+                            if(anim)anim.speed=speed;
+                            if(!c)return;
+                            c.ChangeLookEyesPtn(look);c.ChangeLookNeckPtn(neck,0);
+                            c.ChangeEyesPtn(ep,false);c.ChangeMouthPtn(mp,false);
+                            c.ChangeEyesOpenMax(eyes);c.ChangeMouthOpenMax(mouth);c.ChangeEyesBlinkFlag(blink);
+                        };
+                    }
+                    anim.speed=0;
+                    anim.Play(anim.GetCurrentAnimatorStateInfo(0).fullPathHash,0,0f);
+                    c.ChangeLookEyesPtn(0);c.ChangeLookNeckPtn(0,0);
+                    c.ChangeEyesPtn(0,false);c.ChangeMouthPtn(0,false);
+                    c.ChangeEyesOpenMax(1);c.ChangeMouthOpenMax(0);c.ChangeEyesBlinkFlag(false);
+                }else Unlock();
+                return "speed="+anim.speed;
+            case "capture":return Capture(c,args);
+            case "load":Unlock();return Card(c,args);case "save":return Card(c,args);
+            case "blink":c.ChangeEyesBlinkFlag(args[1]=="1");return c.GetEyesBlinkFlag().ToString();
+            case "read":return Values(c);
+            case "info":
+                var sb=new StringBuilder(); sb.AppendLine("blink="+c.GetEyesBlinkFlag()+" eyes="+c.GetLookEyesPtn()+" neck="+c.GetLookNeckPtn());
+                foreach(var cam in Camera.allCameras)
+                    sb.AppendLine(cam.name+" "+cam.transform.position.ToString("F4")+" "+cam.transform.forward.ToString("F4")+" fov="+cam.fieldOfView+" mask="+cam.cullingMask);
+                foreach(var tr in c.objHeadBone.GetComponentsInChildren<Transform>())
+                    if(tr.name.StartsWith("cf_J")||tr==c.objHead.transform)
+                        sb.AppendLine(tr.name+" "+tr.position.ToString("F4")+" "+tr.forward.ToString("F4"));
+                return sb.ToString();
+            case "set":
+                int index=int.Parse(args[1],Inv);
+                float value=float.Parse(args[2],Inv);
+                if(index<0||index>=c.fileFace.shapeValueFace.Length||!(value>=-1&&value<=2))throw new ArgumentOutOfRangeException();
+                if(!c.SetShapeFaceValue(index,value))throw new Exception("slider rejected");
+                c.UpdateShapeFace();
+                return Values(c);
+            default:throw new ArgumentException("unknown command");
+        }
+    }
+}
+
+
+
