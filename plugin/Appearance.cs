@@ -300,11 +300,7 @@ public sealed partial class FaceLab {
         if (hairChg) {
             c.Reload(true, true, false, true, true);
         }
-        if (restore != null) {
-            c.ChangeEyesPtn(0, false);
-            c.ChangeEyesOpenMax(1);
-            c.ChangeEyesBlinkFlag(false);
-        }
+        if (restore != null) ForceEyesOpen(c);
         return AppearRead(c);
     }
 }

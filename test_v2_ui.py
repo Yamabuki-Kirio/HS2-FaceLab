@@ -59,7 +59,7 @@ def main():
             app.processEvents()
         ui_shot = WORK / 'v2_ui_test.png'
         win.grab().save(str(ui_shot))
-        assert win.makeupBtn.isEnabled() and win.overlayBtn.isEnabled(), 'Stage 1.5/2 buttons disabled'
+        assert win.makeupBtn.isEnabled() and win.deepBtn.isEnabled() and win.overlayBtn.isEnabled(), 'Stage 1.5/Deep/2 buttons disabled'
         assert win.hoverSplit.isChecked(), 'hoverSplit should default checked'
 
         # Verify interactive hover 50/50 split & curtain wipe on tiles

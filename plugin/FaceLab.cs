@@ -18,6 +18,7 @@ public sealed partial class FaceLab : BaseUnityPlugin {
     void Start() {
         root=Path.GetFullPath(Path.Combine(Paths.GameRootPath,@"..\HS2-FaceLab\workspace"));
         Directory.CreateDirectory(root);
+        InitOverlayGlossFix();
         Logger.LogInfo("FaceLab ready");
     }
     void Write(string name,string data){
@@ -60,7 +61,20 @@ public sealed partial class FaceLab : BaseUnityPlugin {
     }
     Action restore;
     void Unlock(){if(restore!=null){var f=restore;restore=null;f();}var c=MakerAPI.InsideAndLoaded?MakerAPI.GetCharacterControl():null;if(c!=null)RestoreClothes(c);}
-    void OnDestroy(){Unlock();}
+    void ForceEyesOpen(ChaControl c){
+        c.ChangeEyesPtn(0,false);
+        c.ChangeEyesBlinkFlag(false);
+        c.ChangeEyesOpenMax(1f);
+        if(c.fbsCtrl!=null && c.fbsCtrl.BlinkCtrl!=null){
+            c.fbsCtrl.BlinkCtrl.SetForceOpen();
+            c.fbsCtrl.BlinkCtrl.SetFixedFlags(1);
+        }
+        if(c.eyesCtrl!=null){
+            c.eyesCtrl.SetOpenRateForce(1f);
+            c.eyesCtrl.CalcBlend(1f);
+        }
+    }
+    void OnDestroy(){UnpatchOverlayGlossFix();Unlock();}
     string Run(ChaControl c,string[] args){
         switch(args[0]){
             case "extras":return Extras(c,args);
@@ -104,8 +118,8 @@ public sealed partial class FaceLab : BaseUnityPlugin {
                     anim.speed=0;
                     anim.Play(anim.GetCurrentAnimatorStateInfo(0).fullPathHash,0,0f);
                     c.ChangeLookEyesPtn(0);c.ChangeLookNeckPtn(0,0);
-                    c.ChangeEyesPtn(0,false);c.ChangeMouthPtn(0,false);
-                    c.ChangeEyesOpenMax(1);c.ChangeMouthOpenMax(0);c.ChangeEyesBlinkFlag(false);
+                    c.ChangeMouthPtn(0,false);c.ChangeMouthOpenMax(0);
+                    ForceEyesOpen(c);
                 }else Unlock();
                 return "speed="+anim.speed;
             case "capture":return Capture(c,args);

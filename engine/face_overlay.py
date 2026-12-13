@@ -82,46 +82,110 @@ def warp_photo_to_render(target_rgb, hs2_rgb):
     return warped, pr
 
 
-def inpaint_hair_strands(warped_rgb, pr):
-    """Detect and cleanly inpaint forehead bangs & outer-brow temple hair outside facial features."""
+def _preprocess_target(target_rgb):
+    """Upscale low-res faces (<260px wide) 2x with Lanczos + gentle bilateral smoothing."""
+    try:
+        pt = _landmarks(target_rgb)
+    except ValueError:
+        return target_rgb
+    face_px_w = float(np.linalg.norm(pt[454] - pt[234]))
+    if face_px_w >= 260.0:
+        return target_rgb
+    up = cv2.resize(target_rgb, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_LANCZOS4)
+    up = cv2.bilateralFilter(up, d=5, sigmaColor=14, sigmaSpace=14)
+    try:
+        _landmarks(up)
+        return up
+    except ValueError:
+        return target_rgb
+
+
+def _eyeball_cut_mask(h, w, pr):
+    cut = np.ones((h, w), dtype=np.float32)
+    for e_idx in ([33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7],
+                  [362, 398, 384, 385, 386, 387, 388, 466, 263, 249, 390, 373, 374, 380, 381, 382]):
+        cv2.fillPoly(cut, [np.round(pr[e_idx]).astype(np.int32)], 0.0)
+    return cv2.GaussianBlur(cut, (5, 5), 1.1)
+
+
+def inpaint_hair_strands(warped_rgb, pr, include_brows=True):
+    """Detect and cleanly inpaint forehead bangs, glabella, & temple hair using pure skin fill (zero black bleed)."""
     h, w = warped_rgb.shape[:2]
     luma = warped_rgb @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
 
     cheek_m = np.zeros((h, w), dtype=np.uint8)
     for c_idx in ([117, 118, 101, 205, 187, 123], [346, 347, 330, 425, 411, 352]):
         cv2.fillPoly(cheek_m, [np.round(pr[c_idx]).astype(np.int32)], 1)
+    skin_px = warped_rgb[(cheek_m > 0) & (luma > 75.0)]
+    if len(skin_px) < 15:
+        skin_px = warped_rgb[cheek_m > 0]
     skin_vals = luma[cheek_m > 0]
     skin_luma = float(np.median(skin_vals)) if len(skin_vals) else 170.0
+    skin_rgb = np.median(skin_px, axis=0) if len(skin_px) else np.array([210.0, 185.0, 165.0], np.float32)
 
-    # Protected anatomical features (eyes + 5px, brows core + 1px, nostrils, mouth)
+    # Protected anatomical features (eyes + 5px, nostrils, mouth)
     prot_eyes = np.zeros((h, w), dtype=np.uint8)
     for e_idx in ([33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7],
                   [362, 398, 384, 385, 386, 387, 388, 466, 263, 249, 390, 373, 374, 380, 381, 382],
                   [61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146],
                   [98, 97, 2, 326, 327, 278, 344, 440, 4, 220, 115, 48]):
         cv2.fillPoly(prot_eyes, [np.round(pr[e_idx]).astype(np.int32)], 1)
-    prot = cv2.dilate(prot_eyes, np.ones((11, 11), np.uint8))
+    prot = cv2.dilate(prot_eyes, np.ones((7, 7), np.uint8))
 
-    prot_brows = np.zeros((h, w), dtype=np.uint8)
-    for b_idx in ([55, 65, 52, 53, 46, 70, 63, 105, 66, 107],
-                  [285, 295, 282, 283, 276, 300, 293, 334, 296, 336]):
-        cv2.fillPoly(prot_brows, [np.round(pr[b_idx]).astype(np.int32)], 1)
-    prot |= cv2.dilate(prot_brows, np.ones((3, 3), np.uint8))
+    if include_brows:
+        # Protect full tapered brow arch including outer tail [46]/[276] (avoid chopped brow ends)
+        prot_brows = np.zeros((h, w), dtype=np.uint8)
+        for b_idx in ([55, 65, 52, 53, 46, 63, 105, 66, 107],
+                      [285, 295, 282, 283, 276, 293, 334, 296, 336]):
+            cv2.fillPoly(prot_brows, [np.round(pr[b_idx]).astype(np.int32)], 1)
+        prot |= cv2.dilate(prot_brows, np.ones((3, 3), np.uint8))
 
-    # Hair strands anywhere outside protected eyes/brows, especially above upper eyelid line
-    eye_top_y = float(min(pr[159, 1], pr[386, 1]) - 3.0)
-    yy = np.arange(h, dtype=np.float32)[:, None]
-    hair_dark = ((luma < 0.70 * skin_luma) | ((yy < eye_top_y) & (luma < 0.82 * skin_luma))) & (prot == 0)
-    hair_mask = cv2.dilate(hair_dark.astype(np.uint8) * 255, np.ones((5, 5), np.uint8))
+    # Build strict clean face interior polygon so outside hair corners NEVER leak
+    inner_face = np.zeros((h, w), dtype=np.uint8)
+    face_rim = pr[[10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377,
+                   152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109]]
+    cv2.fillPoly(inner_face, [np.round(face_rim).astype(np.int32)], 1)
+
+    brow_top_y = float(np.min(pr[[70, 63, 105, 66, 107, 336, 296, 334, 293, 300], 1])) - 1.5
+    eye_bot_y = float(max(pr[145, 1], pr[374, 1]))
+    glab_x0 = float(min(pr[107, 0], pr[55, 0]))
+    glab_x1 = float(max(pr[336, 0], pr[285, 0]))
+
+    # Morph black-hat detects thin wispy dark bangs anywhere on forehead/temples
+    bhat = cv2.morphologyEx(luma, cv2.MORPH_BLACKHAT, np.ones((11, 11), np.uint8))
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    above_fold = yy < (brow_top_y if include_brows else eye_bot_y - 4.0)
+    hair_interior = (
+        (inner_face > 0)
+        & (prot == 0)
+        & (
+            (luma < 0.65 * skin_luma)
+            | (above_fold & ((luma < 0.87 * skin_luma) | (bhat > 13.0)))
+            | ((xx >= glab_x0) & (xx <= glab_x1) & (yy < pr[8, 1]) & (luma < 0.85 * skin_luma))
+        )
+    )
+    hair_mask = cv2.dilate(hair_interior.astype(np.uint8) * 255, np.ones((5, 5), np.uint8))
+
+    # Paint exterior (outside face rim) cleanly to skin_rgb FIRST
+    out_work = warped_rgb.copy()
+    ext_soft = cv2.GaussianBlur((inner_face == 0).astype(np.float32), (13, 13), 4.0)[..., None]
+    out_work = np.clip(out_work.astype(np.float32) * (1.0 - ext_soft) + skin_rgb[None, None, :] * ext_soft, 0, 255).astype(np.uint8)
 
     if np.count_nonzero(hair_mask) < 10:
-        return warped_rgb
-    bgr = cv2.cvtColor(warped_rgb, cv2.COLOR_RGB2BGR)
-    clean_bgr = cv2.inpaint(bgr, hair_mask, 7, cv2.INPAINT_TELEA)
-    clean_rgb = cv2.cvtColor(clean_bgr, cv2.COLOR_BGR2RGB)
-    soft = cv2.GaussianBlur(hair_mask.astype(np.float32) / 255.0, (7, 7), 2.0)[..., None]
-    smooth_rgb = cv2.GaussianBlur(clean_rgb, (5, 5), 1.5)
-    out = warped_rgb.astype(np.float32) * (1.0 - soft) + smooth_rgb.astype(np.float32) * soft
+        return out_work
+
+    # Pure clean-skin normalized convolution with wide support (zero horizontal step lines!)
+    w_clean = ((inner_face > 0) & (prot == 0) & (~hair_interior)).astype(np.float32)
+    num = cv2.GaussianBlur(out_work.astype(np.float32) * w_clean[..., None], (35, 35), 11.0)
+    den = cv2.GaussianBlur(w_clean, (35, 35), 11.0)[..., None]
+    mix = np.clip(den / 0.08, 0.0, 1.0)
+    skin_local = np.where(den > 1e-4, num / np.maximum(den, 1e-4), skin_rgb[None, None, :])
+    skin_fill = np.clip(skin_local * mix + skin_rgb[None, None, :] * (1.0 - mix), 0.0, 255.0)
+
+    soft = cv2.GaussianBlur((hair_mask > 0).astype(np.float32), (15, 15), 4.5)
+    soft = soft * (prot == 0).astype(np.float32)
+    soft = soft[..., None]
+    out = out_work.astype(np.float32) * (1.0 - soft) + skin_fill * soft
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
@@ -184,8 +248,9 @@ def build_core_mask(warped_rgb, pr, mask_style='core', include_brows=True):
     mask = np.zeros((h, w), dtype=np.float32)
 
     if include_brows:
-        brow_arc = pr[[139, 70, 63, 105, 66, 107, 9, 336, 296, 334, 293, 300, 368]].copy()
-        brow_arc[1:-1, 1] -= 7.0
+        # Tight brow arc hugging upper brow hairs (+2.5px max) and pinching temple corners inward
+        brow_arc = pr[[113, 70, 63, 105, 66, 107, 9, 336, 296, 334, 293, 300, 342]].copy()
+        brow_arc[1:-1, 1] -= 2.5
         top_poly = brow_arc
     else:
         # Strictly follow upper-eyelid crease below eyebrow hair so brow shadow never bleeds into FaceOver
@@ -205,11 +270,7 @@ def build_core_mask(warped_rgb, pr, mask_style='core', include_brows=True):
     mask = cv2.GaussianBlur(mask, (23, 23), 7.5)
 
     # Cut out eyeball openings strictly + thin 1px inner lip-parting seam only (preserving whole lips & Cupid's bow!)
-    cut = np.ones((h, w), dtype=np.float32)
-    for e_idx in ([33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7],
-                  [362, 398, 384, 385, 386, 387, 388, 466, 263, 249, 390, 373, 374, 380, 381, 382]):
-        cv2.fillPoly(cut, [np.round(pr[e_idx]).astype(np.int32)], 0.0)
-    cut = cv2.GaussianBlur(cut, (5, 5), 1.1)
+    cut = _eyeball_cut_mask(h, w, pr)
 
     mouth_slit = np.ones((h, w), dtype=np.float32)
     slit_pts = np.round(pr[[78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308]]).astype(np.int32)
@@ -220,18 +281,20 @@ def build_core_mask(warped_rgb, pr, mask_style='core', include_brows=True):
     return np.clip(mask, 0.0, 1.0)
 
 
-def rasterize_to_uv(rgb_512, alpha_512, fuv_path, tex_size=1024):
-    """Bake 512x512 RGB+alpha directly onto the live deformed head's UV map via BakeMesh projection."""
+def build_uv_remap(fuv_path, h=512, w=512, tex_size=1024):
+    """Precompute UV <- screen-space remap LUT + grazing-angle falloff from BakeMesh .fuv."""
     verts, tris = read_fuv(fuv_path)
-    src_rgba = np.dstack([rgb_512, np.round(np.clip(alpha_512, 0.0, 1.0) * 255.0).astype(np.uint8)])
+    gx, gy = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+    src_xy = np.stack([gx, gy], axis=-1)
 
-    out = np.zeros((tex_size, tex_size, 4), dtype=np.uint8)
-    h, w = rgb_512.shape[:2]
+    map_xy = np.zeros((tex_size, tex_size, 2), dtype=np.float32)
+    falloff_map = np.zeros((tex_size, tex_size), dtype=np.float32)
+    valid = np.zeros((tex_size, tex_size), dtype=bool)
 
     for i0, i1, i2 in tris:
         v0, v1, v2 = verts[i0], verts[i1], verts[i2]
         mean_f = float(np.mean([v0[4], v1[4], v2[4]]))
-        if mean_f < 0.01:
+        if mean_f <= 0.10:
             continue
         sx = np.array([v0[2], v1[2], v2[2]], dtype=np.float32)
         sy = np.array([v0[3], v1[3], v2[3]], dtype=np.float32)
@@ -252,40 +315,210 @@ def rasterize_to_uv(rgb_512, alpha_512, fuv_path, tex_size=1024):
         src_tri = np.column_stack([sx - sx0, sy - sy0]).astype(np.float32)
         dst_tri = np.column_stack([ux - ux0, vy - vy0]).astype(np.float32)
         M = cv2.getAffineTransform(src_tri, dst_tri)
-        patch = cv2.warpAffine(src_rgba[sy0:sy1, sx0:sx1], M, (ux1 - ux0, vy1 - vy0), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-        falloff = float(np.clip((mean_f - 0.02) / 0.38, 0.0, 1.0))
-        patch[..., 3] = np.round(patch[..., 3].astype(np.float32) * falloff).astype(np.uint8)
-
+        patch_xy = cv2.warpAffine(
+            src_xy[sy0:sy1, sx0:sx1], M, (ux1 - ux0, vy1 - vy0),
+            flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE,
+        )
         tri_m = np.zeros((vy1 - vy0, ux1 - ux0), dtype=np.uint8)
         cv2.fillConvexPoly(tri_m, np.round(dst_tri).astype(np.int32), 1)
-        dst = out[vy0:vy1, ux0:ux1]
-        sel = (tri_m > 0) & (patch[..., 3] > dst[..., 3])
-        dst[sel] = patch[sel]
+        f_tri = float(np.clip((mean_f - 0.10) / 0.42, 0.0, 1.0) ** 1.15)
+        dst_f = falloff_map[vy0:vy1, ux0:ux1]
+        sel = (tri_m > 0) & (f_tri > dst_f)
+        map_xy[vy0:vy1, ux0:ux1][sel] = patch_xy[sel]
+        dst_f[sel] = f_tri
+        valid[vy0:vy1, ux0:ux1][sel] = True
+
+    return dict(
+        map_x=np.ascontiguousarray(map_xy[..., 0]),
+        map_y=np.ascontiguousarray(map_xy[..., 1]),
+        falloff=falloff_map,
+        valid=valid,
+        tex_size=tex_size,
+    )
+
+
+def rasterize_with_lut(rgb_512, alpha_512, lut):
+    """Fast (<25ms) UV texture bake using precomputed LUT + border mipmap dilation."""
+    tex_size = lut['tex_size']
+    rgb_u8 = np.clip(rgb_512, 0, 255).astype(np.uint8)
+    alp_f = np.clip(alpha_512, 0.0, 1.0).astype(np.float32)
+
+    uv_rgb = cv2.remap(rgb_u8, lut['map_x'], lut['map_y'], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    uv_alp = cv2.remap(alp_f, lut['map_x'], lut['map_y'], cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+    uv_alp = np.where(lut['valid'], uv_alp * lut['falloff'], 0.0)
+    alp_u8 = np.round(np.clip(uv_alp, 0.0, 1.0) * 255.0).astype(np.uint8)
+
+    out = np.zeros((tex_size, tex_size, 4), dtype=np.uint8)
+    out[..., :3] = uv_rgb
+    out[..., 3] = alp_u8
 
     # Dilate RGB into zero-alpha borders to eliminate mipmap dark seams
     rgb = out[..., :3].copy()
-    alp = out[..., 3]
     k = np.ones((3, 3), np.uint8)
-    valid = (alp > 4).astype(np.uint8)
+    val = (alp_u8 > 4).astype(np.uint8)
     for _ in range(5):
         dil = cv2.dilate(rgb, k)
-        vnext = cv2.dilate(valid, k)
-        fill = (valid == 0) & (vnext > 0)
+        vnext = cv2.dilate(val, k)
+        fill = (val == 0) & (vnext > 0)
         rgb[fill] = dil[fill]
-        valid = vnext
+        val = vnext
     out[..., :3] = rgb
     return out
 
 
+def rasterize_to_uv(rgb_512, alpha_512, fuv_path, tex_size=1024):
+    """Bake 512x512 RGB+alpha directly onto the live deformed head's UV map via BakeMesh projection."""
+    h, w = rgb_512.shape[:2]
+    lut = build_uv_remap(fuv_path, h=h, w=w, tex_size=tex_size)
+    return rasterize_with_lut(rgb_512, alpha_512, lut)
+
+
 def bake_face_overlay(target_rgb, hs2_rgb, fuv_path, out_png, opacity=0.70, mask_style='core', include_brows=True, tex_size=1024, mode='over', skin_color=None):
     """End-to-end CPU bake of hair-inpainted, globally color-matched photo detail onto HS2 face UV."""
-    warped, pr = warp_photo_to_render(target_rgb, hs2_rgb)
-    clean_warped = inpaint_hair_strands(warped, pr)
+    warped, pr = warp_photo_to_render(_preprocess_target(target_rgb), hs2_rgb)
+    clean_warped = inpaint_hair_strands(warped, pr, include_brows=include_brows)
     mask = build_core_mask(clean_warped, pr, mask_style=mask_style, include_brows=include_brows)
     eq_rgb = match_skin_lab_global(clean_warped, hs2_rgb, pr, mode=mode, skin_color=skin_color)
     rgba_uv = rasterize_to_uv(eq_rgb, mask * float(opacity), fuv_path, tex_size=tex_size)
     Image.fromarray(rgba_uv, 'RGBA').save(out_png)
     return out_png, eq_rgb, mask
+
+
+def bake_face_overlay_closed_loop(
+    target_rgb, hs2_rgb, fuv_path, out_png, render_with_overlay_fn,
+    mode='over', opacity=0.78, mask_style='core', include_brows=True,
+    iters=3, tex_size=1024, skin_color=None, lut=None,
+):
+    """Closed-loop Albedo UV De-Lighting: neutralizes uneven photo light & nose glare for seamless 3D shading."""
+    h, w = hs2_rgb.shape[:2]
+    if lut is None:
+        lut = build_uv_remap(fuv_path, h=h, w=w, tex_size=tex_size)
+
+    warped, pr = warp_photo_to_render(_preprocess_target(target_rgb), hs2_rgb)
+    clean_warped = inpaint_hair_strands(warped, pr, include_brows=include_brows)
+    mask = build_core_mask(clean_warped, pr, mask_style=mask_style, include_brows=include_brows)
+    eq_goal = match_skin_lab_global(clean_warped, hs2_rgb, pr, mode='over')
+
+    # Protect anatomical features (eyes, brows, nose base, mouth) from low-freq flat-lighting subtraction
+    feat_keep = np.zeros((h, w), dtype=np.float32)
+    f_lists = [
+        [33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7],
+        [362, 398, 384, 385, 386, 387, 388, 466, 263, 249, 390, 373, 374, 380, 381, 382],
+        [98, 97, 2, 326, 327, 278, 344, 440, 4, 220, 115, 48],
+        [61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146],
+    ]
+    if include_brows:
+        f_lists.extend([
+            [55, 65, 52, 53, 46, 70, 63, 105, 66, 107],
+            [285, 295, 282, 283, 276, 300, 293, 334, 296, 336],
+        ])
+    for f_idx in f_lists:
+        cv2.fillPoly(feat_keep, [np.round(pr[f_idx]).astype(np.int32)], 1.0)
+    feat_keep = cv2.GaussianBlur(cv2.dilate(feat_keep, np.ones((9, 9), np.uint8)), (17, 17), 5.0)
+
+    # 1. Extract uniform flat-lit albedo from photo in LAB (remove left-right directional lighting tilt on skin!)
+    cheek_m = np.zeros((h, w), dtype=np.uint8)
+    for c_idx in ([117, 118, 101, 205, 187, 123], [346, 347, 330, 425, 411, 352]):
+        cv2.fillPoly(cheek_m, [np.round(pr[c_idx]).astype(np.int32)], 1)
+    goal_lab = cv2.cvtColor(eq_goal, cv2.COLOR_RGB2LAB).astype(np.float32)
+    hs2_lab = cv2.cvtColor(hs2_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+
+    g_med = np.median(goal_lab[cheek_m > 0], axis=0) if np.count_nonzero(cheek_m) >= 10 else np.array([190.0, 134.0, 142.0], np.float32)
+    h_med = np.median(hs2_lab[cheek_m > 0], axis=0) if np.count_nonzero(cheek_m) >= 10 else np.array([190.0, 134.0, 142.0], np.float32)
+
+    Lg_lo = cv2.GaussianBlur(goal_lab[..., 0], (0, 0), 22.0)
+    # Harmonize directional L* tilt softly outside protected features while keeping photo richness
+    albedo_lab = goal_lab.copy()
+    flat_w = (1.0 - 0.72 * feat_keep)
+    albedo_lab[..., 0] = np.clip(goal_lab[..., 0] - 0.55 * flat_w * (Lg_lo - g_med[0]), 0.0, 255.0)
+    # Neutralize slow color tint drift across cheeks so edge fade matches bare HS2 skin seamlessly
+    ag_lo = cv2.GaussianBlur(goal_lab[..., 1], (0, 0), 24.0)
+    bg_lo = cv2.GaussianBlur(goal_lab[..., 2], (0, 0), 24.0)
+    albedo_lab[..., 1] = np.clip(goal_lab[..., 1] - 0.65 * flat_w * (ag_lo - h_med[1]), 0.0, 255.0)
+    albedo_lab[..., 2] = np.clip(goal_lab[..., 2] - 0.65 * flat_w * (bg_lo - h_med[2]), 0.0, 255.0)
+
+    # Soft-knee highlight compression (now that SkinCreateDetailTex is genuinely matte!)
+    hi_ex = np.maximum(0.0, albedo_lab[..., 0] - (h_med[0] + 4.0))
+    albedo_lab[..., 0] = np.clip(albedo_lab[..., 0] - 0.48 * hi_ex, 0.0, 255.0)
+
+    # Gentle nose-bridge anti-glare attenuation
+    nose_m = np.zeros((h, w), dtype=np.float32)
+    cv2.polylines(nose_m, [np.round(pr[[168, 6, 197, 195, 5, 4, 1]]).astype(np.int32)], False, 1.0, thickness=12)
+    nose_m = cv2.GaussianBlur(nose_m, (19, 19), 5.5)
+    hs2_nose_ex = np.maximum(0.0, cv2.GaussianBlur(hs2_lab[..., 0], (0, 0), 7.0) - h_med[0])
+    albedo_lab[..., 0] = np.clip(albedo_lab[..., 0] - 0.40 * nose_m * hs2_nose_ex, 0.0, 255.0)
+
+    # Smoothly feather outer skin boundary toward HS2 cheek albedo (zero visible boundary crescent!)
+    edge_blend = np.clip((1.0 - mask) * 1.15, 0.0, 1.0) * (1.0 - feat_keep)
+    albedo_lab[..., 0] = albedo_lab[..., 0] * (1.0 - edge_blend) + h_med[0] * edge_blend
+    albedo_lab[..., 1] = albedo_lab[..., 1] * (1.0 - edge_blend) + h_med[1] * edge_blend
+    albedo_lab[..., 2] = albedo_lab[..., 2] * (1.0 - edge_blend) + h_med[2] * edge_blend
+
+    eff_alpha = np.clip(mask * float(opacity), 0.0, 1.0)
+    goal_matte_u8 = cv2.cvtColor(np.round(np.clip(albedo_lab, 0.0, 255.0)).astype(np.uint8), cv2.COLOR_LAB2RGB)
+    hs2_f = hs2_rgb.astype(np.float32)
+    goal_512 = (1.0 - eff_alpha[..., None]) * hs2_f + eff_alpha[..., None] * goal_matte_u8.astype(np.float32)
+    goal_lab_512 = cv2.cvtColor(np.round(np.clip(goal_512, 0, 255)).astype(np.uint8), cv2.COLOR_RGB2LAB).astype(np.float32)
+
+    src_lab = albedo_lab.copy()
+    if mode == 'under' and skin_color is not None:
+        # Compensate subtle FaceUnder tint while staying warm natural East Asian skin
+        sc = np.asarray(skin_color[:3], dtype=np.float32)
+        ratio = np.maximum(sc / max(float(sc.mean()), 0.2), 0.72)
+        tmp_rgb = cv2.cvtColor(np.round(src_lab).astype(np.uint8), cv2.COLOR_LAB2RGB).astype(np.float32)
+        tmp_rgb = np.clip(tmp_rgb / (ratio[None, None, :] ** 0.35), 0.0, 255.0)
+        src_lab = cv2.cvtColor(np.round(tmp_rgb).astype(np.uint8), cv2.COLOR_RGB2LAB).astype(np.float32)
+
+    roi_eval = eff_alpha > 0.35
+    if np.count_nonzero(roi_eval) < 50:
+        roi_eval = eff_alpha > 0.15
+    skin_roi = (cheek_m > 0) & (eff_alpha > 0.45)
+    if np.count_nonzero(skin_roi) < 25:
+        skin_roi = roi_eval
+    spatial_fb = (mask > 0.25).astype(np.float32)
+
+    rmse_hist = []
+    best_rmse = float('inf')
+    best_rgba = None
+
+    for _ in range(max(1, int(iters))):
+        src_u8 = cv2.cvtColor(np.round(np.clip(src_lab, 0.0, 255.0)).astype(np.uint8), cv2.COLOR_LAB2RGB)
+        rgba_uv = rasterize_with_lut(src_u8, eff_alpha, lut)
+        Image.fromarray(rgba_uv, 'RGBA').save(out_png)
+        r_path = render_with_overlay_fn(out_png, mode)
+        R_k = cv2.cvtColor(cv2.imread(str(r_path)), cv2.COLOR_BGR2RGB).astype(np.float32)
+        rmse = float(np.sqrt(np.mean((goal_512 - R_k)[roi_eval] ** 2)))
+        rmse_hist.append(round(rmse, 3))
+        if rmse < best_rmse:
+            best_rmse = rmse
+            best_rgba = rgba_uv
+
+        R_lab = cv2.cvtColor(np.round(R_k).astype(np.uint8), cv2.COLOR_RGB2LAB).astype(np.float32)
+        err_lab = goal_lab_512 - R_lab
+
+        # Global closed-loop cheek LAB gain + gentle smooth spatial luminance (sigma=14, clamped [-8, +8])
+        d_glob = np.median(err_lab[skin_roi], axis=0)
+        dL_glob = float(np.clip(0.55 * d_glob[0], -10.0, 10.0))
+        da_glob = float(np.clip(0.55 * d_glob[1], -6.0, 6.0))
+        db_glob = float(np.clip(0.55 * d_glob[2], -6.0, 6.0))
+
+        dL_sp = np.clip(0.35 * cv2.GaussianBlur(err_lab[..., 0], (0, 0), 14.0), -8.0, 8.0) * spatial_fb
+
+        src_lab[..., 0] = np.clip(src_lab[..., 0] + dL_glob * (0.4 + 0.6 * eff_alpha) + dL_sp, 8.0, 245.0)
+        src_lab[..., 1] = np.clip(src_lab[..., 1] + da_glob * (0.4 + 0.6 * eff_alpha), 90.0, 175.0)
+        src_lab[..., 2] = np.clip(src_lab[..., 2] + db_glob * (0.4 + 0.6 * eff_alpha), 95.0, 185.0)
+
+    src_u8 = cv2.cvtColor(np.round(np.clip(src_lab, 0.0, 255.0)).astype(np.uint8), cv2.COLOR_LAB2RGB)
+    rgba_final = rasterize_with_lut(src_u8, eff_alpha, lut)
+    Image.fromarray(rgba_final, 'RGBA').save(out_png)
+    r_final = render_with_overlay_fn(out_png, mode)
+    R_f = cv2.cvtColor(cv2.imread(str(r_final)), cv2.COLOR_BGR2RGB).astype(np.float32)
+    rmse_f = float(np.sqrt(np.mean((goal_512 - R_f)[roi_eval] ** 2)))
+    rmse_hist.append(round(rmse_f, 3))
+    if best_rgba is not None and best_rmse < rmse_f:
+        Image.fromarray(best_rgba, 'RGBA').save(out_png)
+
+    return out_png, rmse_hist, clean_warped, mask
 
 
 def set_overlay(png_path_or_none, mode='under'):

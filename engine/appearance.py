@@ -9,13 +9,13 @@ from .vision import detectors, image
 WHITELIST_PATH = ROOT / 'models' / 'realistic_assets.json'
 
 DEFAULT_WHITELIST = {
-    'eyebrowId': [6, 0, 1, 2, 3, 4, 5, 7, 8],
-    'eyelashesId': [6, 0, 1, 2, 3, 4, 5, 7],
-    'pupilId': [23, 0, 2, 3, 5, 7, 8, 25],
-    'hlId': [6, 13, 0, 1, 2, 3, 4, 5],
-    'lipId': [4, 0, 1, 2, 3, 5, 6],
+    'eyebrowId': [9, 0, 6, 11, 16, 17, 5, 8, 10, 15, 18],
+    'eyelashesId': [6, 3, 0, 5, 7, 2, 1, 4],
+    'pupilId': [2, 23, 0, 7, 8, 25, 3, 5],
+    'hlId': [6, 7, 13, 44, 0, 20, 4],
+    'lipId': [1, 4, 8, 3, 0, 2, 6],
     'cheekId': [0, 1, 2, 3, 4],
-    'eyeshadowId': [0, 1, 2, 5, 24],
+    'eyeshadowId': [0, 24, 1, 2, 5],
 }
 
 
@@ -163,8 +163,8 @@ def calibrate_appearance(target_rgb, render_fn, apply_hair=None):
 
     init_upd = dict(
         moleId=0,
-        detailId=14,
-        detailPower=0.20,
+        detailId=0,
+        detailPower=0.0,
         skinGloss=0.16,
         skinMetallic=0.0,
         eyeshadowId=0,
@@ -174,14 +174,14 @@ def calibrate_appearance(target_rgb, render_fn, apply_hair=None):
         cheekColor=[0.88, 0.55, 0.52, 0.0],
         cheekGloss=0.0,
         skinColor=[float(cheek_warm[0]), float(cheek_warm[1]), float(cheek_warm[2]), 1.0],
-        lipId=4,
+        lipId=1,
         lipColor=[float(lip_init[0]), float(lip_init[1]), float(lip_init[2]), 0.56],
-        lipGloss=0.25,
+        lipGloss=0.28,
         eyebrowId=9,
-        eyebrowColor=[float(brow_init[0]), float(brow_init[1]), float(brow_init[2]), 0.98],
-        eyelashesId=0,
+        eyebrowColor=[float(brow_init[0]), float(brow_init[1]), float(brow_init[2]), 0.90],
+        eyelashesId=6,
         eyelashesColor=[0.02, 0.02, 0.02, 1.0],
-        pupilId=23,
+        pupilId=2,
         pupilColor=[float(pupil_init[0]), float(pupil_init[1]), float(pupil_init[2]), 1.0],
         blackId=0,
         blackColor=[0.04, 0.03, 0.03, 1.0],
@@ -242,10 +242,113 @@ def calibrate_appearance(target_rgb, render_fn, apply_hair=None):
         desired_brow = np.clip(rcol['cheek'] * brow_ratio * 0.65, 14.0, 56.0)
         gain_brow = np.clip(desired_brow / np.maximum(rcol['brow'], 15.0), 0.70, 1.25)
         bc_new = np.clip(bc * (0.55 * gain_brow + 0.45), 0.03, 0.10)
-        upd['eyebrowColor'] = [float(bc_new[0]), float(bc_new[1]), float(bc_new[2]), 0.98]
+        upd['eyebrowColor'] = [float(bc_new[0]), float(bc_new[1]), float(bc_new[2]), 0.90]
 
         cur = set_appear(upd)
     return cur, tcol
+
+
+def optimize_appearance_assets(target_rgb, cur_ap, render_ap_fn, fast=False):
+    """Coordinate search over verified vanilla brows/lashes/pupils/lips maximizing Dual-Identity."""
+    from . import identity
+    emb_t = identity.dual_embedding(target_rgb)
+    if emb_t is None:
+        return dict(cur_ap), {}
+
+    hair_keys = {'hairBackId', 'hairFrontId', 'hairSideId', 'hairColor'}
+    best_ap = dict(cur_ap)
+    evals = 0
+    changes = []
+
+    def _nohair(ap):
+        return {k: v for k, v in ap.items() if k not in hair_keys}
+
+    def evaluate(ap_dict):
+        nonlocal evals
+        idx = evals
+        evals += 1
+        p = render_ap_fn(idx, _nohair(ap_dict))
+        r_rgb = image(p)
+        emb_r = identity.dual_embedding(r_rgb)
+        sim = identity.dual_similarity(emb_r, emb_t)
+        if sim is None:
+            return -10.0, dict(sface=0.0, arcface=0.0, ensemble=0.0), 0.0
+        reg = identity.regional_scores(target_rgb, r_rgb)
+        reg_mean = (reg['eyes'] + reg['nose'] + reg['mouth']) / 3.0 if reg else 0.0
+        obj = float(sim['ensemble']) + 0.08 * reg_mean
+        return obj, sim, reg_mean
+
+    best_obj, init_sim, init_reg = evaluate(best_ap)
+    best_sim = dict(init_sim)
+    best_reg = init_reg
+
+    def sweep(group_name, cands):
+        nonlocal best_ap, best_obj, best_sim, best_reg
+        picked = None
+        for tag, upd in cands:
+            cand = dict(best_ap)
+            cand.update(upd)
+            if all(cand.get(k) == best_ap.get(k) for k in upd):
+                continue
+            obj, sim, reg_m = evaluate(cand)
+            if obj > best_obj + 0.0020:
+                best_obj, best_sim, best_reg = obj, sim, reg_m
+                best_ap = cand
+                picked = f'{group_name}={tag}'
+        if picked:
+            changes.append(picked)
+
+    detail_vals = [(0, 0.0), (14, 0.12)] if fast else [(0, 0.0), (14, 0.12), (14, 0.22), (6, 0.14)]
+    sweep('detail', [(f'{d}/{p:.2f}', dict(detailId=d, detailPower=p)) for d, p in detail_vals])
+
+    lash_vals = [6, 3, 0] if fast else [6, 3, 0, 5, 7]
+    sweep('eyelashesId', [(str(v), dict(eyelashesId=v)) for v in lash_vals])
+
+    brow_vals = [9, 0, 6, 11] if fast else [9, 0, 6, 11, 16, 17, 5, 8]
+    sweep('eyebrowId', [(str(v), dict(eyebrowId=v)) for v in brow_vals])
+
+    bc = list(best_ap.get('eyebrowColor', [0.06, 0.05, 0.05, 0.90]))
+    b_alphas = [0.78, 0.92] if fast else [0.72, 0.86, 0.96]
+    sweep('browAlpha', [(f'{a:.2f}', dict(eyebrowColor=[bc[0], bc[1], bc[2], a])) for a in b_alphas])
+
+    pupil_vals = [2, 23, 0] if fast else [2, 23, 0, 7, 8, 25]
+    sweep('pupilId', [(str(v), dict(pupilId=v)) for v in pupil_vals])
+
+    hl_vals = [6, 7, 44] if fast else [6, 7, 13, 44, 0]
+    sweep('hlId', [(str(v), dict(hlId=v)) for v in hl_vals])
+
+    pw_vals = [0.59, 0.64, 0.69] if fast else [0.56, 0.61, 0.66, 0.71]
+    sweep('pupilW', [(f'{pw:.2f}', dict(pupilW=pw, pupilH=round(pw * 0.96, 4))) for pw in pw_vals])
+
+    py_vals = [0.45, 0.50, 0.55] if fast else [0.42, 0.47, 0.52, 0.57]
+    sweep('pupilY', [(f'{py:.2f}', dict(pupilY=py)) for py in py_vals])
+
+    lip_vals = [1, 4, 8] if fast else [1, 4, 8, 3, 0, 2]
+    sweep('lipId', [(str(v), dict(lipId=v)) for v in lip_vals])
+
+    lc = list(best_ap.get('lipColor', [0.75, 0.52, 0.50, 0.56]))
+    lip_styles = [(0.45, 0.22), (0.60, 0.32)] if fast else [(0.42, 0.20), (0.55, 0.28), (0.68, 0.42)]
+    sweep('lipStyle', [(f'{a:.2f}/{g:.2f}', dict(lipColor=[lc[0], lc[1], lc[2], a], lipGloss=g)) for a, g in lip_styles])
+
+    if not fast:
+        sweep('eyeshadow', [
+            (f'{sid}/{a:.2f}', dict(eyeshadowId=sid, eyeshadowColor=[0.36, 0.25, 0.22, a]))
+            for sid, a in [(0, 0.0), (24, 0.15), (1, 0.14)]
+        ])
+
+    render_ap_fn(evals, _nohair(best_ap))
+    return best_ap, dict(
+        before_sim=float(init_sim['ensemble']),
+        after_sim=float(best_sim['ensemble']),
+        before_sface=float(init_sim['sface']),
+        after_sface=float(best_sim['sface']),
+        before_arcface=float(init_sim['arcface']),
+        after_arcface=float(best_sim['arcface']),
+        before_reg=float(init_reg),
+        after_reg=float(best_reg),
+        evals=evals,
+        changes=changes,
+    )
 
 
 def makeup_proposals(cur, whitelist=None, rng=None):

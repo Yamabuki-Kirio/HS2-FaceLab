@@ -109,6 +109,8 @@ class Project:
         score=None
         features=None
         id_sim=None
+        arc_sim=None
+        sface_sim=None
         try:
             dest_rgb=image(dest)
             _,f,m=analyze(dest_rgb)
@@ -118,13 +120,20 @@ class Project:
                 from . import identity
                 if identity.available():
                     if not hasattr(self,'_emb_t'):
-                        self._emb_t=identity.embedding(image(self.folder/'target.png'))
+                        self._emb_t=identity.dual_embedding(image(self.folder/'target.png'))
                     if self._emb_t is not None:
-                        id_sim=identity.cosine(identity.embedding(dest_rgb),self._emb_t)
+                        ds=identity.dual_similarity(identity.dual_embedding(dest_rgb),self._emb_t)
+                        if ds is not None:
+                            id_sim=ds['ensemble']
+                            arc_sim=ds['arcface']
+                            sface_sim=ds['sface']
         except ValueError:pass
         rec=dict(id=i,parents=parents,values=x.tolist(),extras=z_arr.tolist(),hash=digest(dest),seed=seed,
             template=self.data['template'],label=label,error=score,features=features)
-        if id_sim is not None:rec['idSim']=round(float(id_sim),4)
+        if id_sim is not None:
+            rec['idSim']=round(float(id_sim),4)
+            rec['arcSim']=round(float(arc_sim),4)
+            rec['sfaceSim']=round(float(sface_sim),4)
         if abmx30 is not None:rec['abmx30']={k:np.asarray(v,dtype=np.float32).tolist() for k,v in abmx30.items()}
         if appear is not None:rec['appear']=appear
         if overlay is not None:rec['overlay']=overlay
@@ -161,9 +170,11 @@ class Project:
                     self.report(f'正在用写实头模 Head{hid} 执行 40 维 + 205 骨骼闭环拟合')
                     target_rgb=image(self.folder/'target.png')
                     prof2=face_v2.load_head_profile(hid,self.folder/'template.png')
+                    hair_keys={'hairBackId','hairFrontId','hairSideId','hairColor'}
                     orig_ap=appearance.read_appear()
-                    orig_hair={hk:orig_ap[hk] for hk in ('hairBackId','hairFrontId','hairSideId','hairColor')}
+                    orig_hair={hk:orig_ap[hk] for hk in hair_keys}
                     appearance.set_appear({'hairFrontId':0,'hairSideId':0})
+                    time.sleep(.55)
                     def s1_render(step,s,ab):
                         self.check()
                         self.report('正在测量第 %d 次骨相拟合'%(step+1))
@@ -173,33 +184,43 @@ class Project:
                     Image.fromarray(s1_info['crop']).save(self.folder/'aligned.png')
                     np.save(self.folder/'prediction.npy',np.array(s1_info['target_fde'],dtype=np.float32))
                     _,target13,meta13=analyze(target_rgb)
-                    self.data.update(target=target13.tolist(),detection=meta13,fit=s1_info['history'],calibrated=prof2 is not None,dense_target=s1_info['target_dense'])
+                    self.data.update(target=target13.tolist(),detection=meta13,fit=s1_info['history'],calibrated=prof2 is not None,dense_target=s1_info['target_dense'],s0_init=s1_info['s0'])
                     initial=fit.native(np.array(s1_info['target_fde'],dtype=np.float32),base)
                     self.report('正在闭环校准肤色、唇色、眉位与虹膜')
                     face_v2.apply_face_abmx(abmx30_base)
-                    appear_base,_=appearance.calibrate_appearance(target_rgb,lambda:maker.render('col_'+uid(),best,.28))
+                    appear_base,_=appearance.calibrate_appearance(target_rgb,lambda:maker.render('col_'+uid(),best,.25))
                     z_brow,_=face_v2.fit_eyebrow_layout(
                         target_rgb,
-                        lambda zz:(maker.extras(np.r_[zz[:5],np.ones(6,np.float32)]),face_v2.apply_face_abmx(abmx30_base),maker.render('brow_'+uid(),best,.25))[2],
+                        lambda zz:(appearance.set_appear({'eyebrowLayout':[float(v) for v in zz[:4]],'eyebrowTilt':float(zz[4])}),face_v2.apply_face_abmx(abmx30_base),maker.render('brow_'+uid(),best,.20))[2],
                         zbase,
                         steps=2,
                     )
                     zbase[:5]=z_brow[:5]
                     appear_base['eyebrowLayout']=[float(v) for v in zbase[:4]]
                     appear_base['eyebrowTilt']=float(zbase[4])
-                    appear_base=appearance.set_appear(appear_base)
+                    appear_base=appearance.set_appear({k:v for k,v in appear_base.items() if k not in hair_keys})
                     face_v2.apply_face_abmx(abmx30_base)
-                    self.report('正在执行 SFace 3D 身份深度闭环优化')
-                    best,abmx30_base,id_info=face_v2.optimize_identity_3d(
+                    self.report('正在优选写实眉/睫/瞳孔/唇妆')
+                    appear_base,_=appearance.optimize_appearance_assets(
+                        target_rgb,appear_base,
+                        lambda idx,upd:(self.check(),appearance.set_appear(upd),maker.render('ap_'+uid(),best,.18))[2],
+                        fast=True,
+                    )
+                    self.report('正在执行 ArcFace/SFace 3D 身份深度闭环优化')
+                    best,abmx30_base,z_opt,id_info=face_v2.optimize_identity_deep(
                         target_rgb,
                         best,
                         abmx30_base,
                         np.array(s1_info['s0'],dtype=np.float32),
-                        lambda idx,s,ab:(self.check(),face_v2.apply_face_abmx(ab),maker.render('id2_'+uid(),s,.25))[2],
-                        max_evals=18,
+                        lambda idx,s,ab:(self.check(),face_v2.apply_face_abmx(ab),maker.render('id2_'+uid(),s,.18))[2],
+                        max_evals=36,
                     )
+                    if z_opt is not None:zbase[:5]=z_opt[:5]
+                    appear_base['eyebrowLayout']=[float(v) for v in zbase[:4]]
+                    appear_base['eyebrowTilt']=float(zbase[4])
                     if id_info:self.data['id_opt']=id_info
                     appear_base=appearance.set_appear({**appear_base,**orig_hair})
+                    time.sleep(.55)
                     face_v2.apply_face_abmx(abmx30_base)
                 else:
                     initial,v,target,meta,crop=fit.target(self.folder/'target.png',base)
@@ -586,8 +607,80 @@ class Project:
             abmx=False,focus='妆容优选',seconds=round(time.monotonic()-t0,2),peakMiB=max(peak or [0]),explore=False))
         self.data['cursor']=len(self.data['rounds'])-1
         self.save()
+    def advance_deep_refine(self):
+        """Deep 42-slider + 8-ABMX + 5-brow + verified vanilla asset optimization for maximum 3D likeness."""
+        from . import appearance,face_v2,face_overlay
+        if self.data.get('renderer') not in ('0.4.0','0.5.0','0.6.0'):raise ValueError('请先以当前版本重新生成')
+        r=self.current
+        if not r or len(r['selected'])!=1:raise ValueError('请单选一张作为深度精修起点')
+        parent=r['selected'][0]
+        src=self.item(parent)
+        x=vals(src)
+        z=np.array(src.get('extras',np.zeros(11,np.float32)),dtype=np.float32)
+        ab30=({k:np.array(v,dtype=np.float32) for k,v in src['abmx30'].items()} if src.get('abmx30') else face_v2.default_abmx())
+        ov=src.get('overlay')
+        seed=uuid.uuid4().int>>96
+        rng=np.random.default_rng(seed)
+        t0=time.monotonic()
+        target_rgb=image(self.folder/'target.png')
+        s0_vec=np.array(self.data.get('s0_init',x),dtype=np.float32)
+        hair_keys={'hairBackId','hairFrontId','hairSideId','hairColor'}
+        ids=[parent]
+        peak=[]
+        self.preview(parent)
+        with maker.session(self.iris_template(self.iris(parent))):
+            if not src.get('extras'):z=maker.extras()
+            face_overlay.set_overlay(None,'under');face_overlay.set_overlay(None,'over')
+            ap_src=dict(src.get('appear') or appearance.read_appear())
+            orig_hair={hk:ap_src[hk] for hk in hair_keys if hk in ap_src}
+            ap_open=appearance.set_appear({**{k:v for k,v in ap_src.items() if k not in hair_keys},'hairFrontId':0,'hairSideId':0})
+            time.sleep(.55)
+            face_v2.apply_face_abmx(ab30)
+            self.report('深度精修 · 写实素材协同搜索 (1/2)')
+            ap_opt,_=appearance.optimize_appearance_assets(
+                target_rgb,ap_open,
+                lambda idx,upd:(self.check(),appearance.set_appear(upd),maker.render('dap_'+uid(),x,.18))[2],
+                fast=False,
+            )
+            self.report('深度精修 · 42 滑块 + 8 骨骼 ArcFace/SFace 精修 (2/2)')
+            best_s,best_ab,best_z,id_info=face_v2.optimize_identity_deep(
+                target_rgb,x,ab30,s0_vec,
+                lambda idx,s,ab:(self.check(),face_v2.apply_face_abmx(ab),maker.render('did_'+uid(),s,.18))[2],
+                max_evals=110,
+                brow_fn=lambda zc,s,ab:(appearance.set_appear({'eyebrowLayout':[float(v) for v in zc[:4]],'eyebrowTilt':float(zc[4])}),face_v2.apply_face_abmx(ab),maker.render('dbrow_'+uid(),s,.18))[2],
+                z_init=z,
+            )
+            ap_opt['eyebrowLayout']=[float(v) for v in best_z[:4]]
+            ap_opt['eyebrowTilt']=float(best_z[4])
+            ap_final=appearance.set_appear({**ap_opt,**orig_hair})
+            time.sleep(.55)
+            face_v2.apply_face_abmx(best_ab)
+            for k in range(1,9):
+                self.check()
+                self.report('深度精修 · 正在渲染候选 %d / 8'%k)
+                if k==1:
+                    sx,sz,sab,lbl=best_s,best_z,best_ab,'深度精修最优'
+                else:
+                    sig=[0,0,.025,.030,.035,.040,.045,.050,.055][k]
+                    sx=best_s.copy()
+                    dlt=rng.normal(0,sig,54)
+                    dlt[rng.random(54)<.45]=0
+                    sx[:54]=np.clip(sx[:54]+dlt,-.35,1.35)
+                    sz=regions.jitter(best_z,rng,sig,abmx=True)
+                    sab=best_ab
+                    lbl='精修微调'
+                key=self.capture(sx,[parent],seed,lbl,sz,abmx30=sab,appear=ap_final,overlay=ov)
+                ids.append(key)
+                peak.append(memory() or 0)
+            face_overlay.set_overlay(None,'under');face_overlay.set_overlay(None,'over')
+        best_id=max(ids,key=lambda ci:self.item(ci).get('idSim') or -1.0)
+        self.data['rounds'].append(dict(ids=ids,selected=[best_id],best=best_id,first=parent if r['depth']==1 else r['first'],
+            previous=self.data['cursor'],depth=r['depth']+1,seed=seed,locks=[],
+            abmx=True,focus='深度精修',deep_info=id_info,seconds=round(time.monotonic()-t0,2),peakMiB=max(peak or [0]),explore=False))
+        self.data['cursor']=len(self.data['rounds'])-1
+        self.save()
     def advance_overlay(self):
-        """Stage 2: Lock bones & makeup, bake BakeMesh UV overlay across blend strengths."""
+        """Stage 2: Lock bones & makeup, bake Closed-Loop De-Lit UV overlays across modes & blend strengths."""
         from . import appearance,face_v2,face_overlay
         if self.data.get('renderer') not in ('0.4.0','0.5.0','0.6.0'):raise ValueError('请先以当前版本重新生成')
         r=self.current
@@ -602,6 +695,7 @@ class Project:
         t0=time.monotonic()
         ids=[]
         peak=[]
+        hair_keys={'hairBackId','hairFrontId','hairSideId','hairColor'}
         target_rgb=image(self.folder/'target.png')
         with maker.session(self.iris_template(self.iris(parent))):
             if not src.get('extras'):z=maker.extras()
@@ -619,52 +713,70 @@ class Project:
                 maker.extras(z)
                 if ap_base is not None:ap_base=appearance.set_appear(ap_base)
                 else:ap_base=appearance.read_appear()
-            orig_hair={hk:ap_base[hk] for hk in ('hairBackId','hairFrontId','hairSideId','hairColor')}
-            appearance.set_appear({'hairFrontId':0,'hairSideId':0})
+            orig_hair={hk:ap_base[hk] for hk in hair_keys}
+            ap_open=appearance.set_appear({'hairFrontId':0,'hairSideId':0})
+            time.sleep(.55)
             if ab30 is not None:face_v2.apply_face_abmx(ab30)
             face_overlay.set_overlay(None,'under');face_overlay.set_overlay(None,'over')
             base_shot=maker.render('ov_base_'+uid(),x,.35)
             maker.request('faceuv',base_shot.stem,0,.5,0,19,9)
             fuv_path=WORK/(base_shot.stem+'.fuv')
             hs2_rgb=image(base_shot)
-            appearance.set_appear(orig_hair)
-            if ab30 is not None:face_v2.apply_face_abmx(ab30)
-            # Candidate 0: pure 0% native comparison
-            k0=self.capture(x,[parent],seed,'0% 无贴图',z,abmx30=ab30,appear=ap_base,overlay=None)
-            ids.append(k0)
+            lut=face_overlay.build_uv_remap(fuv_path,h=512,w=512,tex_size=1024)
             options=[
-                ('底层融合 60%','under',0.60,'core',False),
-                ('底层融合 80%','under',0.80,'core',False),
-                ('底层含眉 75%','under',0.75,'core',True),
-                ('眼鼻融合 55%','over',0.55,'eye_nose',False),
-                ('全脸精融 55%','over',0.55,'core',False),
-                ('全脸精融 70%','over',0.70,'core',False),
-                ('含眉精融 65%','over',0.65,'core',True),
-                ('含眉精融 75%','over',0.75,'core',True),
+                ('底层融合 70%','under',0.70,'core',False),
+                ('底层融合 85%','under',0.85,'core',False),
+                ('底层含眉 85%','under',0.85,'core',True),
+                ('眼鼻融合 65%','over',0.65,'eye_nose',False),
+                ('无眉精融 65%','over',0.65,'core',False),
+                ('无眉精融 75%','over',0.75,'core',False),
+                ('含眉精融 80%','over',0.80,'core',True),
+                ('含眉精融 90%','over',0.90,'core',True),
             ]
+            ov_results=[]
             for k,(label,mode,opac,mstyle,inc_b) in enumerate(options):
                 self.check()
-                self.report('贴图融合 · 正在烘焙并实拍 %d / 8'%(k+1))
-                ov_name=f'uv_{uid()}.png'
-                ov_path=self.folder/ov_name
-                face_overlay.bake_face_overlay(
-                    target_rgb,hs2_rgb,fuv_path,ov_path,
-                    opacity=opac,mask_style=mstyle,include_brows=inc_b,tex_size=1024,
-                    mode=mode,skin_color=ap_base['skinColor'][:3],
-                )
-                ap_ov=dict(ap_base)
+                self.report('闭环去高光贴图 · 正在烘培 %d / 8 (%s)'%(k+1,label))
+                ap_ov_open={ak:av for ak,av in ap_open.items() if ak not in hair_keys}
                 if mstyle=='core':
                     lc=list(ap_base['lipColor'])
-                    ap_ov['lipColor']=[lc[0],lc[1],lc[2],lc[3]*(0.18 if inc_b else 0.25)]
+                    ap_ov_open['lipColor']=[lc[0],lc[1],lc[2],lc[3]*(0.12 if inc_b else 0.22)]
                 if inc_b:
                     bc=list(ap_base['eyebrowColor'])
-                    ap_ov['eyebrowColor']=[bc[0],bc[1],bc[2],0.12]
+                    ap_ov_open['eyebrowColor']=[bc[0],bc[1],bc[2],0.05]
+                appearance.set_appear(ap_ov_open)
+                if ab30 is not None:face_v2.apply_face_abmx(ab30)
+                ov_name=f'uv_{uid()}.png'
+                ov_path=self.folder/ov_name
+                def cl_render(png_p,md):
+                    face_overlay.set_overlay(None,'under');face_overlay.set_overlay(None,'over')
+                    face_overlay.set_overlay(png_p,mode=md)
+                    return maker.render('ov_cl_'+uid(),x,.20)
+                face_overlay.bake_face_overlay_closed_loop(
+                    target_rgb,hs2_rgb,fuv_path,ov_path,cl_render,
+                    mode=mode,opacity=opac,mask_style=mstyle,include_brows=inc_b,
+                    iters=2,tex_size=1024,skin_color=ap_base['skinColor'][:3],lut=lut,
+                )
+                ap_ov={**ap_base,**ap_ov_open}
                 ov_rec=dict(mode=mode,file=ov_name,hash=digest(ov_path),opacity=opac,style=mstyle,include_brows=inc_b)
+                ov_results.append((label,ap_ov,ov_rec))
+            # Restore hair once and capture all 9 candidates cleanly
+            face_overlay.set_overlay(None,'under');face_overlay.set_overlay(None,'over')
+            appearance.set_appear(ap_base)
+            time.sleep(.55)
+            if ab30 is not None:face_v2.apply_face_abmx(ab30)
+            self.report('闭环去高光贴图 · 正在带发实拍 0 / 8')
+            k0=self.capture(x,[parent],seed,'0% 无贴图',z,abmx30=ab30,appear=ap_base,overlay=None)
+            ids.append(k0)
+            for k,(label,ap_ov,ov_rec) in enumerate(ov_results):
+                self.check()
+                self.report('闭环去高光贴图 · 正在带发实拍 %d / 8'%(k+1))
                 key=self.capture(x,[parent],seed,label,z,abmx30=ab30,appear=ap_ov,overlay=ov_rec)
                 ids.append(key)
                 peak.append(memory() or 0)
             face_overlay.set_overlay(None,'under');face_overlay.set_overlay(None,'over')
-        self.data['rounds'].append(dict(ids=ids,selected=[],best=ids[6],first=parent if r['depth']==1 else r['first'],
+        best_id=max(ids,key=lambda ci:self.item(ci).get('idSim') or -1.0)
+        self.data['rounds'].append(dict(ids=ids,selected=[best_id],best=best_id,first=parent if r['depth']==1 else r['first'],
             previous=self.data['cursor'],depth=r['depth']+1,seed=seed,locks=list(regions.GROUPS),
             abmx=False,focus='贴图融合',seconds=round(time.monotonic()-t0,2),peakMiB=max(peak or [0]),explore=False))
         self.data['cursor']=len(self.data['rounds'])-1

@@ -1,4 +1,4 @@
-"""End-to-end FaceLab v2 pipeline CLI: Stage 1 (headId=1 40-dim regularized dual fit + brow fit) -> Stage 1.5 -> Stage 2."""
+"""End-to-end FaceLab v2 pipeline CLI: Cycle 2 Deep 3D Opt -> Cycle 3 Closed-Loop UV De-Lighting -> Cycle 4 Multi-Angle Check."""
 import argparse
 import shutil
 import time
@@ -7,19 +7,26 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 from tools.cards import read, face
-from tools.client import ROOT, WORK, request
+from tools.client import WORK, request
 from engine import maker, face_v2, appearance, face_overlay, identity
 from engine.vision import image, analyze, detectors
 from engine.face_metrics import dense_features, dense_loss
 from engine.fde import predict
 
-# Clean forehead-exposing soft parted dark hair matching target brow visibility (B4 F56 S2)
+# Long straight dark hair matching natural East Asian brow visibility (B0 F56 S2)
 DEFAULT_HAIR = dict(
-    hairBackId=4,
+    hairBackId=0,
     hairFrontId=56,
     hairSideId=2,
     hairColor=[0.04, 0.032, 0.03, 1.0],
 )
+
+ANGLES = [
+    ('0° Front', 0.0, 0.0),
+    ('+25° 3/4', 25.0, 0.0),
+    ('-25° 3/4', -25.0, 0.0),
+    ('+58° Profile', 58.0, -3.0),
+]
 
 
 def _align_ipd(img, sz=512):
@@ -39,14 +46,12 @@ def _save_and_verify(name, tpl_name, sliders, z_extras, abmx, ap_dict, ov_path, 
     ap_eff['eyebrowLayout'] = [float(v) for v in z_arr[:4]]
     ap_eff['eyebrowTilt'] = float(z_arr[4])
     appearance.set_appear(ap_eff)
+    time.sleep(0.55)
     face_v2.apply_face_abmx(abmx)
+    face_overlay.set_overlay(None, mode='under')
+    face_overlay.set_overlay(None, mode='over')
     if ov_path is not None:
-        face_overlay.set_overlay(None, mode='under')
-        face_overlay.set_overlay(None, mode='over')
         face_overlay.set_overlay(ov_path, mode=ov_mode)
-    else:
-        face_overlay.set_overlay(None, mode='under')
-        face_overlay.set_overlay(None, mode='over')
     shot = maker.render(name + '_pre', sliders, 0.45)
     request('save', name, shot.stem)
     card = WORK / (name + '.png')
@@ -111,12 +116,15 @@ def run_pipeline(photo_path, template_path=None, out_dir=None, match_hair=True, 
     prof = face_v2.load_head_profile(head_id, tpl)
     print(f'[v2] Template={tpl.name} (headId={head_id}), calibrated={prof is not None}', flush=True)
 
+    hair_keys = {'hairBackId', 'hairFrontId', 'hairSideId', 'hairColor'}
+
     with maker.session(tpl_name) as base_sliders:
         z_init = maker.extras()
         orig_ap = appearance.read_appear()
-        orig_hair = {k: orig_ap[k] for k in ('hairBackId', 'hairFrontId', 'hairSideId', 'hairColor')}
+        orig_hair = {k: orig_ap[k] for k in hair_keys}
         # Clear front/side bangs so Stage 1 bone fit, color calibration, brow fit, and faceuv have 0 hair occlusion
         appearance.set_appear({'hairFrontId': 0, 'hairSideId': 0})
+        time.sleep(0.55)
 
         # Stage 1: Full FDE 205-dim + Prior-Regularized 40-dim Closed-Loop Bone Fit
         def s1_render(step, s, ab):
@@ -132,100 +140,154 @@ def run_pipeline(photo_path, template_path=None, out_dir=None, match_hair=True, 
         s1_shot = maker.render('v2_stage1_bone', best_s, 0.35)
         shutil.copyfile(s1_shot, out_dir / 'stage1_bone.png')
 
-        # Stage 1.5: Color/skin/eye calibration + eyebrow pose fit on open forehead
+        # Stage 1.5: Color/skin/eye calibration + eyebrow pose fit + realistic asset search on open forehead
         ap_best, _ = appearance.calibrate_appearance(
-            target_rgb, lambda: maker.render('v2_s15_col', best_s, 0.28), apply_hair=None
+            target_rgb, lambda: maker.render('v2_s15_col', best_s, 0.25), apply_hair=None
         )
         z_best, brow_err = face_v2.fit_eyebrow_layout(
             target_rgb,
-            lambda z: (maker.extras(np.r_[z[:5], np.ones(6, np.float32)]), face_v2.apply_face_abmx(best_ab), maker.render('v2_brow_fit', best_s, 0.25))[2],
+            lambda z: (appearance.set_appear({'eyebrowLayout': [float(v) for v in z[:4]], 'eyebrowTilt': float(z[4])}), face_v2.apply_face_abmx(best_ab), maker.render('v2_brow_fit', best_s, 0.20))[2],
             z_init,
             steps=2,
         )
         ap_best['eyebrowLayout'] = [float(v) for v in z_best[:4]]
         ap_best['eyebrowTilt'] = float(z_best[4])
-        ap_best = appearance.set_appear(ap_best)
+        ap_best = appearance.set_appear({k: v for k, v in ap_best.items() if k not in hair_keys})
         face_v2.apply_face_abmx(best_ab)
 
-        # Stage 1.8: Identity-guided 3D refinement using CPU SFace cosine similarity (still open forehead, matte skin)
+        ap_best, ap_info = appearance.optimize_appearance_assets(
+            target_rgb, ap_best, lambda idx, upd: (appearance.set_appear(upd), maker.render(f'v2_ap_{idx}', best_s, 0.18))[1], fast=False
+        )
+        ap_best = appearance.set_appear({k: v for k, v in ap_best.items() if k not in hair_keys})
+        print(f'[Stage 1.5b] Assets Ens: {ap_info.get("before_sim", 0):.4f} -> {ap_info.get("after_sim", 0):.4f} changes={ap_info.get("changes", [])}', flush=True)
+
+        # Stage 1.8: Deep 42-slider + 8-ABMX + 5-brow Dual-Identity Optimization (open forehead, matte skin)
         s0_vec = np.array(s1_info['s0'], dtype=np.float32)
-        best_s, best_ab, id_info = face_v2.optimize_identity_3d(
+        best_s, best_ab, z_opt, id_info = face_v2.optimize_identity_deep(
             target_rgb,
             best_s,
             best_ab,
             s0_vec,
-            lambda idx, s, ab: (face_v2.apply_face_abmx(ab), maker.render(f'v2_id_{idx}', s, 0.25))[1],
-            max_evals=24,
+            lambda idx, s, ab: (face_v2.apply_face_abmx(ab), maker.render(f'v2_id_{idx}', s, 0.18))[1],
+            max_evals=120,
+            brow_fn=lambda zc, s, ab: (appearance.set_appear({'eyebrowLayout': [float(v) for v in zc[:4]], 'eyebrowTilt': float(zc[4])}), face_v2.apply_face_abmx(ab), maker.render('v2_id_brow', s, 0.18))[2],
+            z_init=z_best,
         )
+        if z_opt is not None:
+            z_best = z_opt
+        ap_best['eyebrowLayout'] = [float(v) for v in z_best[:4]]
+        ap_best['eyebrowTilt'] = float(z_best[4])
+        ap_open = appearance.set_appear({k: v for k, v in ap_best.items() if k not in hair_keys})
         face_v2.apply_face_abmx(best_ab)
         s15_open_shot = maker.render('v2_stage15_open', best_s, 0.35)
         shutil.copyfile(s15_open_shot, out_dir / 'stage15_open.png')
-        print(f'[Stage 1.8] SFace open-face: {id_info.get("before_sim", 0):.4f} -> {id_info.get("after_sim", 0):.4f} '
-              f'({id_info.get("evals", 0)} evals, improved={id_info.get("improvements", [])})', flush=True)
-        print(f'[Stage 1.5] Brow fit err={brow_err:.4f}, skin={[round(x,3) for x in ap_best["skinColor"]]}, '
-              f'lip={[round(x,3) for x in ap_best["lipColor"]]}, pupil={[round(x,3) for x in ap_best["pupilColor"]]}', flush=True)
+        print(f'[Stage 1.8] Deep 3D open-face: ens {id_info.get("before_sim", 0):.4f} -> {id_info.get("after_sim", 0):.4f} '
+              f'(Arc={id_info.get("after_arcface", 0):.4f}, SFace={id_info.get("after_sface", 0):.4f}, evals={id_info.get("evals", 0)})', flush=True)
 
-        # Stage 2 projection map on final identity-refined unobstructed mesh
+        # Stage 2 projection map & cached LUT on final unobstructed mesh
         face_overlay.set_overlay(None, mode='under')
         face_overlay.set_overlay(None, mode='over')
         base_for_ov = maker.render('v2_ov_base', best_s, 0.35)
         request('faceuv', 'v2_ov_base', 0, 0.5, 0, 19, 9)
         fuv_path = WORK / 'v2_ov_base.fuv'
         hs2_rgb = image(base_for_ov)
+        lut = face_overlay.build_uv_remap(fuv_path, h=512, w=512, tex_size=1024)
 
-        # Apply matching brow-exposing hair if requested (otherwise restore template hair)
+        # Pre-bake closed-loop de-lit overlays while forehead is clear of hair
+        candidates = [
+            ('cl_over_nobrow_75', 'over', 0.75, 'core', False, 0.22, None),
+            ('cl_over_brow_80', 'over', 0.80, 'core', True, 0.12, 0.05),
+            ('cl_over_brow_90', 'over', 0.90, 'core', True, 0.08, 0.03),
+            ('cl_under_brow_85', 'under', 0.85, 'core', True, 0.12, 0.05),
+        ]
+        ov_pre = []
+        for tag, mode, opac, mstyle, inc_b, lip_scale, brow_alpha in candidates:
+            ap_step = {k: v for k, v in ap_open.items() if k not in hair_keys}
+            lc = list(ap_open['lipColor'])
+            ap_step['lipColor'] = [lc[0], lc[1], lc[2], lc[3] * lip_scale]
+            if inc_b and brow_alpha is not None:
+                bc = list(ap_open['eyebrowColor'])
+                ap_step['eyebrowColor'] = [bc[0], bc[1], bc[2], brow_alpha]
+            appearance.set_appear(ap_step)
+            face_v2.apply_face_abmx(best_ab)
+            ov_png = out_dir / f'uv_{tag}.png'
+
+            def cl_render(png_p, md):
+                face_overlay.set_overlay(None, 'under')
+                face_overlay.set_overlay(None, 'over')
+                face_overlay.set_overlay(png_p, mode=md)
+                return maker.render(f'v2_cl_{tag}', best_s, 0.22)
+
+            _, rmse_hist, _, _ = face_overlay.bake_face_overlay_closed_loop(
+                target_rgb, hs2_rgb, fuv_path, ov_png, cl_render,
+                mode=mode, opacity=opac, mask_style=mstyle, include_brows=inc_b,
+                iters=3, tex_size=1024, skin_color=ap_open['skinColor'][:3], lut=lut,
+            )
+            ov_pre.append((tag, mode, opac, ov_png, ap_step, rmse_hist))
+
+        # Apply matching long straight hair once, restore ABMX, capture Card A & score all Stage 2 variants
+        face_overlay.set_overlay(None, mode='under')
+        face_overlay.set_overlay(None, mode='over')
         hair_set = DEFAULT_HAIR if match_hair else orig_hair
-        ap_best = appearance.set_appear({k: hair_set[k] for k in ('hairBackId', 'hairFrontId', 'hairSideId', 'hairColor')})
-        time.sleep(0.60)
+        ap_hair = appearance.set_appear({**ap_open, **{k: hair_set[k] for k in hair_keys}})
+        time.sleep(0.55)
         face_v2.apply_face_abmx(best_ab)
         s15_shot = maker.render('v2_stage15_appear', best_s, 0.35)
         shutil.copyfile(s15_shot, out_dir / 'stage15_appear.png')
 
-        # Export & reload-verify Card A (Pure 3D Bone + Identity + Appearance)
-        card_a, rel_a, mae_a = _save_and_verify(
-            'v2_card_pure', tpl_name, best_s, z_best, best_ab, ap_best, None, 'under', out_dir
-        )
-        print(f'[Card A] Pure bone+makeup exported & reloaded MAE={mae_a:.4f}', flush=True)
-
-        # Restore state and evaluate seamless Stage 2 photo-to-UV blends (keeping crisp HS2 brows)
-        ap_best['eyebrowLayout'] = [float(v) for v in z_best[:4]]
-        ap_best['eyebrowTilt'] = float(z_best[4])
-        appearance.set_appear(ap_best)
-        face_v2.apply_face_abmx(best_ab)
-
-        emb_t = identity.embedding(target_rgb)
+        # Evaluate overlay candidates with hair ON (zero Reload between swaps!)
+        emb_t = identity.dual_embedding(target_rgb)
         ov_results = []
-        candidates = [
-            ('over_55_nobrow', 'over', 0.55, 'core', False),
-            ('over_65_nobrow', 'over', 0.65, 'core', False),
-            ('over_75_nobrow', 'over', 0.75, 'core', False),
-        ]
-        for tag, mode, opac, mstyle, inc_b in candidates:
-            ov_png = out_dir / f'uv_{tag}.png'
-            face_overlay.bake_face_overlay(
-                target_rgb, hs2_rgb, fuv_path, ov_png,
-                opacity=opac, mask_style=mstyle, include_brows=inc_b, tex_size=1024,
-                mode=mode, skin_color=ap_best['skinColor'][:3],
-            )
-            ap_ov = dict(ap_best)
-            lc = list(ap_best['lipColor'])
-            ap_ov['lipColor'] = [lc[0], lc[1], lc[2], lc[3] * (0.18 if inc_b else 0.25)]
-            appearance.set_appear(ap_ov)
+        for tag, mode, opac, ov_png, ap_step, rmse_hist in ov_pre:
+            ap_ov = {**ap_hair, **ap_step}
+            appearance.set_appear(ap_step)
             face_v2.apply_face_abmx(best_ab)
             face_overlay.set_overlay(None, 'under')
             face_overlay.set_overlay(None, 'over')
             face_overlay.set_overlay(ov_png, mode=mode)
-            shot = maker.render(f'v2_s2_{tag}', best_s, 0.35)
+            shot = maker.render(f'v2_s2_{tag}', best_s, 0.30)
             shutil.copyfile(shot, out_dir / f'stage2_{tag}.png')
-            sim = identity.cosine(identity.embedding(image(shot)), emb_t) or 0.0
-            print(f'[Stage 2] {tag}: SFace_cos={sim:.4f}', flush=True)
-            ov_results.append((tag, mode, opac, ov_png, ap_ov, out_dir / f'stage2_{tag}.png', sim))
+            ds = identity.dual_similarity(identity.dual_embedding(image(shot)), emb_t) or dict(sface=0.0, arcface=0.0, ensemble=0.0)
+            print(f'[Stage 2] {tag}: Ens={ds["ensemble"]:.4f} Arc={ds["arcface"]:.4f} SFace={ds["sface"]:.4f} RMSE={rmse_hist}', flush=True)
+            ov_results.append((tag, mode, opac, ov_png, ap_ov, out_dir / f'stage2_{tag}.png', ds))
 
-        chosen = max(ov_results, key=lambda x: x[6])
+        # Export & reload-verify Card A (Pure 3D Bone + Identity + Appearance)
+        card_a, rel_a, mae_a = _save_and_verify(
+            'v2_card_pure', tpl_name, best_s, z_best, best_ab, ap_hair, None, 'under', out_dir
+        )
+        print(f'[Card A] Pure bone+makeup exported & reloaded MAE={mae_a:.4f}', flush=True)
+
+        # Export & reload-verify Card B (Winning Closed-Loop De-Lit UV Card)
+        chosen = max(ov_results, key=lambda x: x[6]['ensemble'])
         card_b, rel_b, mae_b = _save_and_verify(
             'v2_card_overlay', tpl_name, best_s, z_best, best_ab, chosen[4], chosen[3], chosen[1], out_dir
         )
         print(f'[Card B] Overlay ({chosen[0]}) exported & reloaded MAE={mae_b:.4f}', flush=True)
+
+        # Multi-angle verification on both exported cards (0°, +25°, -25°, +58°)
+        angle_rows = []
+        for rtitle, cname, ctag in [('Card A (Pure 3D)', 'v2_card_pure', 'ca'), ('Card B (Closed-Loop UV)', 'v2_card_overlay', 'cb')]:
+            face_overlay.set_overlay(None, 'under')
+            face_overlay.set_overlay(None, 'over')
+            maker.load(cname)
+            r_imgs = []
+            for a_idx, (albl, yaw, pitch) in enumerate(ANGLES):
+                ap_p = maker.capture_angle(f'v2_ang_{ctag}_{a_idx}', yaw=yaw, pitch=pitch)
+                r_imgs.append((f'{rtitle} | {albl}', Image.open(ap_p).convert('RGB').resize((384, 384), Image.BICUBIC)))
+            angle_rows.append(r_imgs)
+            face_overlay.set_overlay(None, 'under')
+            face_overlay.set_overlay(None, 'over')
+
+    # Save multi_angle_check.png
+    ang_sheet = Image.new('RGB', (384 * len(ANGLES), (384 + 34) * 2), (21, 24, 29))
+    adr = ImageDraw.Draw(ang_sheet)
+    for r_idx, r_imgs in enumerate(angle_rows):
+        y0 = r_idx * (384 + 34)
+        for c_idx, (albl, aim) in enumerate(r_imgs):
+            ang_sheet.paste(aim, (c_idx * 384, y0))
+            adr.text((c_idx * 384 + 10, y0 + 384 + 8), albl, fill=(227, 232, 237))
+    ang_sheet.save(out_dir / 'multi_angle_check.png')
+    shutil.copyfile(out_dir / 'multi_angle_check.png', WORK / 'v2_multi_angle_check.png')
 
     # Quantitative comparison + pixel-aligned half-split check
     f_t = dense_features(target_rgb)
@@ -236,26 +298,27 @@ def run_pipeline(photo_path, template_path=None, out_dir=None, match_hair=True, 
     c_a, _, _ = analyze(image(rel_a))
     c_b, _, _ = analyze(image(rel_b))
     vt, va, vb = predict(c_t), predict(c_a), predict(c_b)
-    sim_open = identity.similarity(target_rgb, image(out_dir / 'stage15_open.png')) or 0.0
-    sim_a = identity.similarity(target_rgb, image(rel_a)) or 0.0
-    sim_b = identity.similarity(target_rgb, image(rel_b)) or 0.0
-    print('\n=== Quantitative Comparison (40-dim + SFace Identity) ===')
-    print(f'SFace Cosine Sim:      Open={sim_open:.4f}, Card A={sim_a:.4f}, Card B={sim_b:.4f}')
-    print(f'Dense 40-dim error:    Open={dense_loss(f_open, f_t):.4f}, Card A={dense_loss(f_a, f_t):.4f}, Card B={dense_loss(f_b, f_t):.4f}')
-    print(f'Upper/Lower lip ratio: target={f_t[23]:.3f}, Open={f_open[23]:.3f}, Card A={f_a[23]:.3f}, Card B={f_b[23]:.3f}')
-    print(f'Chin below lip:        target={f_t[35]:.4f}, Open={f_open[35]:.4f}, Card B={f_b[35]:.4f}')
-    print(f'Jaw / Cheek:           target={f_t[37]:.4f}, Open={f_open[37]:.4f}, Card B={f_b[37]:.4f}')
-    print(f'FDE 54-dim RMSE:       Card A={float(np.sqrt(np.mean((va[:54]-vt[:54])**2))):.4f}, Card B={float(np.sqrt(np.mean((vb[:54]-vt[:54])**2))):.4f}')
+    ds_open = identity.detailed_similarity(target_rgb, image(out_dir / 'stage15_open.png')) or dict(sface=0.0, arcface=0.0, ensemble=0.0)
+    ds_a = identity.detailed_similarity(target_rgb, image(rel_a)) or dict(sface=0.0, arcface=0.0, ensemble=0.0)
+    ds_b = identity.detailed_similarity(target_rgb, image(rel_b)) or dict(sface=0.0, arcface=0.0, ensemble=0.0)
+    reg_a = identity.regional_scores(target_rgb, image(rel_a)) or dict(eyes=0.0, nose=0.0, mouth=0.0)
+    reg_b = identity.regional_scores(target_rgb, image(rel_b)) or dict(eyes=0.0, nose=0.0, mouth=0.0)
+    print('\n=== Quantitative Comparison (Dual SFace + ArcFace_R50 + 40-dim) ===')
+    print(f'Open 3D: Ens={ds_open["ensemble"]:.4f} (Arc={ds_open["arcface"]:.4f}, SFace={ds_open["sface"]:.4f})')
+    print(f'Card A:  Ens={ds_a["ensemble"]:.4f} (Arc={ds_a["arcface"]:.4f}, SFace={ds_a["sface"]:.4f}) | Reg=[e:{reg_a["eyes"]:.3f} n:{reg_a["nose"]:.3f} m:{reg_a["mouth"]:.3f}] | MAE={mae_a:.4f}')
+    print(f'Card B:  Ens={ds_b["ensemble"]:.4f} (Arc={ds_b["arcface"]:.4f}, SFace={ds_b["sface"]:.4f}) | Reg=[e:{reg_b["eyes"]:.3f} n:{reg_b["nose"]:.3f} m:{reg_b["mouth"]:.3f}] | MAE={mae_b:.4f}')
+    print(f'Dense 40-dim error: Open={dense_loss(f_open, f_t):.4f}, Card A={dense_loss(f_a, f_t):.4f}, Card B={dense_loss(f_b, f_t):.4f}')
+    print(f'FDE 54-dim RMSE:    Card A={float(np.sqrt(np.mean((va[:54]-vt[:54])**2))):.4f}, Card B={float(np.sqrt(np.mean((vb[:54]-vt[:54])**2))):.4f}')
 
     # Save IPD-aligned half-split check
     at = _align_ipd(target_rgb)
     split_tiles = [('Target Photo', at)]
     for lbl, img_p in [
-        ('Half: Open 3D (h1)', out_dir / 'stage15_open.png'),
-        ('Half: Pure 3D + Hair', rel_a),
-        ('Half: Over 55% (matte)', out_dir / 'stage2_over_55_nobrow.png'),
-        ('Half: Over 65% (matte)', out_dir / 'stage2_over_65_nobrow.png'),
-        ('Half: Over 75% (matte)', out_dir / 'stage2_over_75_nobrow.png'),
+        ('Open 3D', out_dir / 'stage15_open.png'),
+        ('Card A Pure 3D', rel_a),
+        ('Over NoBrow 75%', out_dir / 'stage2_cl_over_nobrow_75.png'),
+        ('Over Brow 90%', out_dir / 'stage2_cl_over_brow_90.png'),
+        ('Under Brow 85%', out_dir / 'stage2_cl_under_brow_85.png'),
     ]:
         ar = _align_ipd(image(img_p))
         sp = at.copy()
@@ -268,34 +331,38 @@ def run_pipeline(photo_path, template_path=None, out_dir=None, match_hair=True, 
         sh_img.paste(Image.fromarray(im), (idx * 512, 0))
         dr.text((idx * 512 + 10, 516), lbl, fill=(227, 232, 237))
     sh_img.save(out_dir / 'half_split_check.png')
+    shutil.copyfile(out_dir / 'half_split_check.png', WORK / 'v2_half_split_check.png')
 
     if old_render_path and Path(old_render_path).exists():
+        ds_old = identity.detailed_similarity(target_rgb, image(old_render_path)) or dict(sface=0.0, arcface=0.0, ensemble=0.0)
         f_old = dense_features(image(old_render_path))
-        c_old, _, _ = analyze(image(old_render_path))
-        v_old = predict(c_old)
-        sim_old = identity.similarity(target_rgb, image(old_render_path)) or 0.0
-        print(f'OLD BrowEye: SFace_cos={sim_old:.4f}, dense_err={dense_loss(f_old, f_t):.4f}, lip_ratio={f_old[23]:.3f}, FDE_rmse={float(np.sqrt(np.mean((v_old[:54]-vt[:54])**2))):.4f}')
-
+        print(f'OLD BrowEye: Ens={ds_old["ensemble"]:.4f} (Arc={ds_old["arcface"]:.4f}, SFace={ds_old["sface"]:.4f}), dense_err={dense_loss(f_old, f_t):.4f}')
         cols = [
             ('Target Photo', out_dir / 'target.png'),
             ('Old (BrowEye)', Path(old_render_path)),
-            ('V2 Pure 3D (h1)', rel_a),
-            ('V2 Stage2 Overlay', rel_b),
+            ('V2 Pure 3D (Card A)', rel_a),
+            ('V2 Closed-Loop (Card B)', rel_b),
         ]
-        tile = 384
-        sheet = Image.new('RGB', (tile * len(cols), tile + 34), (21, 24, 29))
-        draw = ImageDraw.Draw(sheet)
-        for idx, (label, path) in enumerate(cols):
-            im = Image.open(path).convert('RGB')
-            im.thumbnail((tile, tile))
-            px = idx * tile + (tile - im.width) // 2
-            py = (tile - im.height) // 2
-            sheet.paste(im, (px, py))
-            draw.text((idx * tile + 12, tile + 8), label, fill=(227, 232, 237))
-        sheet.save(out_dir / 'comparison.png')
-        shutil.copyfile(out_dir / 'comparison.png', WORK / 'v2_comparison.png')
-        print('Saved comparison & half_split_check in:', out_dir, flush=True)
-
+    else:
+        cols = [
+            ('Target Photo', out_dir / 'target.png'),
+            ('V2 Open 3D', out_dir / 'stage15_open.png'),
+            ('V2 Pure 3D (Card A)', rel_a),
+            ('V2 Closed-Loop (Card B)', rel_b),
+        ]
+    tile = 384
+    sheet = Image.new('RGB', (tile * len(cols), tile + 34), (21, 24, 29))
+    draw = ImageDraw.Draw(sheet)
+    for idx, (label, path) in enumerate(cols):
+        im = Image.open(path).convert('RGB')
+        im.thumbnail((tile, tile))
+        px = idx * tile + (tile - im.width) // 2
+        py = (tile - im.height) // 2
+        sheet.paste(im, (px, py))
+        draw.text((idx * tile + 12, tile + 8), label, fill=(227, 232, 237))
+    sheet.save(out_dir / 'comparison.png')
+    shutil.copyfile(out_dir / 'comparison.png', WORK / 'v2_comparison.png')
+    print('Saved comparison, half_split_check, & multi_angle_check in:', out_dir, flush=True)
     return out_dir
 
 

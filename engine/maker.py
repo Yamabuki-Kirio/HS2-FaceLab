@@ -12,6 +12,10 @@ def capture(name):
     request('capture',name,0,.5,0,19,9)
     return WORK/(name+'.png')
 
+def capture_angle(name,yaw=0.0,pitch=0.0):
+    request('capture',name,0,.5,0,19,9,yaw,pitch)
+    return WORK/(name+'.png')
+
 def apply(x):
     y=parse(request('apply',','.join(map(str,np.asarray(x,dtype=np.float32)))))
     if not np.allclose(y,x,atol=1e-6,rtol=0):raise RuntimeError('滑块写入不一致')

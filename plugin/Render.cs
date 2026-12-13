@@ -31,8 +31,13 @@ public sealed partial class FaceLab {
             cam.backgroundColor=new Color(.4f,.4f,.4f);
             var head=c.objHead.transform;
             Vector3 point=head.position+head.rotation*new Vector3(float.Parse(a[2],Inv),float.Parse(a[3],Inv),float.Parse(a[4],Inv));
-            go.transform.position=point+head.rotation*new Vector3(0,0,float.Parse(a[6],Inv));
+            float dist=float.Parse(a[6],Inv);
+            float yaw=a.Length>7?float.Parse(a[7],Inv):0f;
+            float pitch=a.Length>8?float.Parse(a[8],Inv):0f;
+            Quaternion orbit=Quaternion.Euler(pitch,yaw,0f);
+            go.transform.position=point+head.rotation*(orbit*new Vector3(0,0,dist));
             go.transform.LookAt(point,head.up);
+            if(restore!=null)ForceEyesOpen(c);
             cam.Render();
             RenderTexture.active=rt;
             tex=new Texture2D(512,512,TextureFormat.RGB24,false);

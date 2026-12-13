@@ -242,6 +242,28 @@ def fit_bone_structure(target_rgb, template_59, prof, render_fn, bone_strength=0
     )
 
 
+_DEEP_SLIDER_ORDER = [
+    # Eyes (13)
+    22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 19, 20, 21,
+    # Nose (11)
+    35, 39, 46, 44, 45, 32, 33, 36, 37, 38, 40,
+    # Mouth (7)
+    48, 49, 51, 52, 53, 47, 50,
+    # Contour / Cheeks / Jaw / Chin (11)
+    0, 4, 5, 6, 7, 9, 10, 11, 14, 15, 18,
+]
+
+_DEEP_ABMX_AXES = [
+    ('cf_J_Mouthup', None, 1, 0.10, 0.72, 1.32),
+    ('cf_J_MouthLow', None, 1, 0.10, 0.72, 1.32),
+    ('cf_J_Nose_tip', None, 0, 0.09, 0.76, 1.24),
+    ('cf_J_Nose_tip', None, 1, 0.09, 0.76, 1.24),
+    ('cf_J_CheekLow_L', 'cf_J_CheekLow_R', 0, 0.09, 0.78, 1.24),
+    ('cf_J_ChinTip_s', None, 0, 0.09, 0.76, 1.24),
+    ('cf_J_ChinTip_s', None, 1, 0.09, 0.76, 1.24),
+    ('cf_J_Eye02_s_L', 'cf_J_Eye02_s_R', 5, 0.018, -0.04, 0.04),
+]
+
 _IDENTITY_BLOCKS = [
     ('眼裂睁开度', [22, 25], (), 0.10),
     ('眼角倾角', [23, 24, 29, 30], (), 0.09),
@@ -256,89 +278,203 @@ _IDENTITY_BLOCKS = [
 ]
 
 
-def optimize_identity_3d(target_rgb, init_sliders, init_abmx, s0, render_fn, max_evals=24):
-    """Perceptual SFace + geometry coordinate search over 3D depth/contour blocks invisible to 2D points."""
+def optimize_identity_deep(target_rgb, init_sliders, init_abmx, s0, render_fn, max_evals=130, brow_fn=None, z_init=None):
+    """Individual-slider + ABMX + optional brow-layout Dual-Identity (SFace + ArcFace_R50) optimizer."""
     from . import identity
-    emb_t = identity.embedding(target_rgb)
+    emb_t = identity.dual_embedding(target_rgb)
+    best_z = np.array(z_init, dtype=np.float32, copy=True) if z_init is not None else None
     if emb_t is None:
-        return init_sliders.copy(), {k: v.copy() for k, v in init_abmx.items()}, {}
+        return init_sliders.copy(), {k: v.copy() for k, v in init_abmx.items()}, best_z, {}
 
     f_t = dense_features(target_rgb)
 
-    def evaluate(idx, s, ab):
-        p = render_fn(idx, s, ab)
-        r_rgb = image(p)
-        emb_r = identity.embedding(r_rgb)
-        if emb_r is None:
-            return -10.0, 0.0, 9.9
-        sim = float(identity.cosine(emb_r, emb_t))
+    def _eval_rgb(r_rgb, s):
+        emb_r = identity.dual_embedding(r_rgb)
+        sim_d = identity.dual_similarity(emb_r, emb_t)
+        if sim_d is None:
+            return -10.0, dict(sface=0.0, arcface=0.0, ensemble=0.0), 9.9, 0.0
+        reg = identity.regional_scores(target_rgb, r_rgb)
+        reg_mean = (reg['eyes'] + reg['nose'] + reg['mouth']) / 3.0 if reg else 0.0
         try:
             fr = dense_features(r_rgb)
             g = dense_loss(fr, f_t)
             lip_diff = abs(float(fr[23] - f_t[23])) / 0.14
         except ValueError:
             g, lip_diff = 2.0, 1.0
-        obj = sim - 0.12 * g - 0.06 * lip_diff
-        return obj, sim, g
+        prior_rms = float(np.sqrt(np.mean((s[:54] - s0[:54]) ** 2)))
+        obj = (
+            float(sim_d['ensemble'])
+            + 0.08 * reg_mean
+            - 0.10 * g
+            - 0.04 * lip_diff
+            - 0.04 * max(0.0, prior_rms - 0.14)
+        )
+        return obj, sim_d, g, reg_mean
+
+    def evaluate(idx, s, ab):
+        p = render_fn(idx, s, ab)
+        return _eval_rgb(image(p), s)
 
     best_s = init_sliders.copy()
     best_ab = {k: v.copy() for k, v in init_abmx.items()}
     evals = 0
-    best_obj, init_sim, init_geom = evaluate(evals, best_s, best_ab)
-    best_sim = init_sim
+    best_obj, init_sim, init_geom, init_reg = evaluate(evals, best_s, best_ab)
+    best_sim = dict(init_sim)
     best_geom = init_geom
+    best_reg = init_reg
     evals += 1
-    winning = []
 
-    def try_step(s_base, ab_base, name, n_idxs, ab_specs, scale):
+    # Priority subset when running a quick budget (e.g. Round 1 UI)
+    slider_pool = _DEEP_SLIDER_ORDER if max_evals >= 60 else [
+        22, 23, 24, 25, 29, 30, 35, 39, 44, 46, 48, 49, 51, 52, 0, 5, 7, 14, 15,
+    ]
+    abmx_pool = _DEEP_ABMX_AXES if max_evals >= 50 else _DEEP_ABMX_AXES[:5]
+
+    win_sliders = []
+    win_abmx = []
+
+    def try_slider(idx, delta):
         nonlocal evals
-        cand_s = s_base.copy()
-        cand_ab = {k: v.copy() for k, v in ab_base.items()}
-        for idx in n_idxs:
-            lo = max(0.04, float(s0[idx]) - 0.30)
-            hi = min(0.96, float(s0[idx]) + 0.30)
-            cand_s[idx] = float(np.clip(cand_s[idx] + scale, lo, hi))
-        for bone, twin, off, stp in ab_specs:
-            b_lo, b_hi = (0.72, 1.32) if off < 4 else (-0.05, 0.05)
-            nv = float(np.clip(cand_ab[bone][off] + (scale / 0.10) * stp, b_lo, b_hi))
-            cand_ab[bone][off] = nv
-            if twin:
-                cand_ab[twin][off] = nv
-        obj, sim, geom = evaluate(evals, cand_s, cand_ab)
+        lo = max(0.04, float(s0[idx]) - 0.32)
+        hi = min(0.96, float(s0[idx]) + 0.32)
+        nv = float(np.clip(best_s[idx] + delta, lo, hi))
+        if abs(nv - float(best_s[idx])) < 1e-4:
+            return None
+        cand_s = best_s.copy()
+        cand_s[idx] = nv
+        obj, sim_d, geom, reg_m = evaluate(evals, cand_s, best_ab)
         evals += 1
-        return obj, sim, geom, cand_s, cand_ab
+        return obj, sim_d, geom, reg_m, cand_s
 
-    # Pass 1: coarse 3D coordinate directions
-    for name, n_idxs, ab_specs, step in _IDENTITY_BLOCKS:
+    def try_abmx(spec, delta):
+        nonlocal evals
+        bone, twin, off, _, lo, hi = spec
+        nv = float(np.clip(best_ab[bone][off] + delta, lo, hi))
+        if abs(nv - float(best_ab[bone][off])) < 1e-5:
+            return None
+        cand_ab = {k: v.copy() for k, v in best_ab.items()}
+        cand_ab[bone][off] = nv
+        if twin:
+            cand_ab[twin][off] = nv
+        obj, sim_d, geom, reg_m = evaluate(evals, best_s, cand_ab)
+        evals += 1
+        return obj, sim_d, geom, reg_m, cand_ab
+
+    # Pass 1: Coarse individual slider sweep (step = 0.10)
+    step_s = 0.10
+    for idx in slider_pool:
         if evals >= max_evals:
             break
-        o_p, s_p, g_p, cs_p, ca_p = try_step(best_s, best_ab, name, n_idxs, ab_specs, +step)
-        if o_p > best_obj + 0.0015:
-            best_obj, best_sim, best_geom, best_s, best_ab = o_p, s_p, g_p, cs_p, ca_p
-            winning.append((name, +step, o_p, s_p))
+        res_p = try_slider(idx, +step_s)
+        if res_p is not None and res_p[0] > best_obj + 0.0012:
+            best_obj, best_sim, best_geom, best_reg, best_s = res_p
+            win_sliders.append((idx, +1.0))
             continue
         if evals >= max_evals:
             break
-        o_m, s_m, g_m, cs_m, ca_m = try_step(best_s, best_ab, name, n_idxs, ab_specs, -step)
-        if o_m > best_obj + 0.0015:
-            best_obj, best_sim, best_geom, best_s, best_ab = o_m, s_m, g_m, cs_m, ca_m
-            winning.append((name, -step, o_m, s_m))
+        res_m = try_slider(idx, -step_s)
+        if res_m is not None and res_m[0] > best_obj + 0.0012:
+            best_obj, best_sim, best_geom, best_reg, best_s = res_m
+            win_sliders.append((idx, -1.0))
 
-    # Pass 2: 0.5x fine pass on winning directions if budget remains
-    win_names = {w[0]: (w[1] > 0) for w in winning}
-    for name, n_idxs, ab_specs, step in _IDENTITY_BLOCKS:
-        if evals >= max_evals or name not in win_names:
+    # Pass 1b: Coarse individual ABMX bone axes sweep
+    for spec in abmx_pool:
+        if evals >= max_evals:
+            break
+        step_a = spec[3]
+        res_p = try_abmx(spec, +step_a)
+        if res_p is not None and res_p[0] > best_obj + 0.0012:
+            best_obj, best_sim, best_geom, best_reg, best_ab = res_p
+            win_abmx.append((spec, +1.0))
             continue
-        sgn = +1.0 if win_names[name] else -1.0
-        o_f, s_f, g_f, cs_f, ca_f = try_step(best_s, best_ab, name, n_idxs, ab_specs, sgn * 0.5 * step)
-        if o_f > best_obj + 0.001:
-            best_obj, best_sim, best_geom, best_s, best_ab = o_f, s_f, g_f, cs_f, ca_f
+        if evals >= max_evals:
+            break
+        res_m = try_abmx(spec, -step_a)
+        if res_m is not None and res_m[0] > best_obj + 0.0012:
+            best_obj, best_sim, best_geom, best_reg, best_ab = res_m
+            win_abmx.append((spec, -1.0))
 
-    return best_s, best_ab, dict(
-        before_sim=init_sim,
-        after_sim=best_sim,
-        before_geom=init_geom,
-        after_geom=best_geom,
-        evals=evals,
-        improvements=[w[0] for w in winning],
+    # Pass 2: Fine bracket refinement on winning coordinates (+0.5x, else -0.45x to catch overshoot)
+    for idx, sgn in win_sliders:
+        if evals >= max_evals:
+            break
+        res_f = try_slider(idx, sgn * 0.5 * step_s)
+        if res_f is not None and res_f[0] > best_obj + 0.0008:
+            best_obj, best_sim, best_geom, best_reg, best_s = res_f
+            continue
+        if evals >= max_evals:
+            break
+        res_b = try_slider(idx, -sgn * 0.45 * step_s)
+        if res_b is not None and res_b[0] > best_obj + 0.0008:
+            best_obj, best_sim, best_geom, best_reg, best_s = res_b
+
+    for spec, sgn in win_abmx:
+        if evals >= max_evals:
+            break
+        step_a = spec[3]
+        res_f = try_abmx(spec, sgn * 0.5 * step_a)
+        if res_f is not None and res_f[0] > best_obj + 0.0008:
+            best_obj, best_sim, best_geom, best_reg, best_ab = res_f
+            continue
+        if evals >= max_evals:
+            break
+        res_b = try_abmx(spec, -sgn * 0.45 * step_a)
+        if res_b is not None and res_b[0] > best_obj + 0.0008:
+            best_obj, best_sim, best_geom, best_reg, best_ab = res_b
+
+    # Pass 3: Optional eyebrow layout z[:5] Dual-Identity polish
+    win_brows = []
+    if brow_fn is not None and best_z is not None:
+        for j in range(5):
+            if evals >= max_evals:
+                break
+            improved_j = False
+            for dlt in (+0.05, -0.05):
+                if evals >= max_evals:
+                    break
+                cand_z = best_z.copy()
+                nv = float(np.clip(cand_z[j] + dlt, 0.15, 0.85))
+                if abs(nv - float(best_z[j])) < 1e-4:
+                    continue
+                cand_z[j] = nv
+                p = brow_fn(cand_z, best_s, best_ab)
+                evals += 1
+                obj, sim_d, geom, reg_m = _eval_rgb(image(p), best_s)
+                if obj > best_obj + 0.0010:
+                    best_obj, best_sim, best_geom, best_reg, best_z = obj, sim_d, geom, reg_m, cand_z
+                    win_brows.append(f'brow[{j}]')
+                    improved_j = True
+                    break
+            if not improved_j:
+                brow_fn(best_z, best_s, best_ab)
+
+    # Ensure live engine holds exact best state
+    render_fn(evals, best_s, best_ab)
+
+    improvements = (
+        [f's{idx}' for idx, _ in win_sliders]
+        + [f'{sp[0]}[{sp[2]}]' for sp, _ in win_abmx]
+        + win_brows
     )
+    return best_s, best_ab, best_z, dict(
+        before_sim=float(init_sim['ensemble']),
+        after_sim=float(best_sim['ensemble']),
+        before_sface=float(init_sim['sface']),
+        after_sface=float(best_sim['sface']),
+        before_arcface=float(init_sim['arcface']),
+        after_arcface=float(best_sim['arcface']),
+        before_geom=float(init_geom),
+        after_geom=float(best_geom),
+        before_reg=float(init_reg),
+        after_reg=float(best_reg),
+        evals=evals,
+        improvements=improvements,
+    )
+
+
+def optimize_identity_3d(target_rgb, init_sliders, init_abmx, s0, render_fn, max_evals=24):
+    """Perceptual Dual-Identity + geometry coordinate search over 3D sliders & ABMX bones."""
+    best_s, best_ab, _, info = optimize_identity_deep(
+        target_rgb, init_sliders, init_abmx, s0, render_fn, max_evals=max_evals
+    )
+    return best_s, best_ab, info

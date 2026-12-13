@@ -185,8 +185,10 @@ class Window(QWidget):
         self.wide=self.btn(bar,'都不像',lambda:self.advance(True))
         self.makeupBtn=self.btn(bar,'妆容优选',self.makeup)
         self.makeupBtn.setToolTip('锁定骨相，从本机写实素材白名单中组合眉/睫毛/瞳孔/唇色')
+        self.deepBtn=self.btn(bar,'深度精修',self.deep_refine)
+        self.deepBtn.setToolTip('运行 42 滑块 + 8 骨骼 + 写实素材 ArcFace/SFace 深度精修（纯 3D 提似度）')
         self.overlayBtn=self.btn(bar,'贴图融合',self.overlay)
-        self.overlayBtn.setToolTip('锁定骨相与妆容，烘焙自适应 UV 人脸贴图多档融合度')
+        self.overlayBtn.setToolTip('锁定骨相与妆容，闭环去高光烘培自适应 UV 人脸贴图多档融合度')
         self.next=self.btn(bar,'生成下一轮',self.advance)
         self.out=self.btn(bar,'满意并导出',self.export,True)
         self.refresh()
@@ -255,6 +257,8 @@ class Window(QWidget):
         self.advance()
     def makeup(self):
         self.run(lambda:self.p.advance_makeup())
+    def deep_refine(self):
+        self.run(lambda:self.p.advance_deep_refine())
     def overlay(self):
         self.run(lambda:self.p.advance_overlay())
     def only(self):
@@ -382,7 +386,11 @@ class Window(QWidget):
             tag=('首选' if r['selected'] and r['selected'][0]==i else ('已选' if t.isChecked() else c['label']))
             t.setText('%02d   %s%s'%(k+1,('✓ '+c['label']) if tag=='首选' else tag,sim_tag if tag not in ('首选','已选') else ''))
             text=c['label']+' · '+i
-            if 'idSim' in c:text+='\nSFace 身份相似度 %.1f%%'%(c['idSim']*100)
+            if 'idSim' in c:
+                if 'arcSim' in c and 'sfaceSim' in c:
+                    text+='\n综合身份相似度 %.1f%% (ArcFace %.1f%% · SFace %.1f%%)'%(c['idSim']*100,c['arcSim']*100,c['sfaceSim']*100)
+                else:
+                    text+='\n综合身份相似度 %.1f%%'%(c['idSim']*100)
             if 'iris' in c:text+='\n虹膜上下 %.3f  宽度 %.3f'%tuple(c['iris'])
             if 'detailError' in c:text+='\n眼睑 %.3f  虹膜 %.3f  眉毛 %.3f'%tuple(c['detailError'])
             t.setToolTip(text)
@@ -393,6 +401,7 @@ class Window(QWidget):
         self.back.setEnabled(bool(idle and r and r['previous']>=0))
         self.wide.setEnabled(bool(idle and r))
         self.makeupBtn.setEnabled(bool(idle and r and len(r['selected'])==1))
+        self.deepBtn.setEnabled(bool(idle and r and len(r['selected'])==1))
         self.overlayBtn.setEnabled(bool(idle and r and len(r['selected'])==1))
         self.next.setEnabled(bool(idle and r and r['selected']))
         self.out.setEnabled(bool(idle and r and len(r['selected'])==1))
