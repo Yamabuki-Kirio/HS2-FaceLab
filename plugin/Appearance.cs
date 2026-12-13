@@ -169,6 +169,8 @@ public sealed partial class FaceLab {
         sb.AppendLine("hairFrontId=" + hp[1].id.ToString(Inv));
         sb.AppendLine("hairSideId=" + hp[2].id.ToString(Inv));
         sb.AppendLine("hairColor=" + FmtColor(hp[0].baseColor));
+        sb.AppendLine("skinGloss=" + b.skinGlossPower.ToString("R", Inv));
+        sb.AppendLine("skinMetallic=" + b.skinMetallicPower.ToString("R", Inv));
         Write("appear_out.txt", sb.ToString());
         return "appear_out.txt";
     }
@@ -264,6 +266,16 @@ public sealed partial class FaceLab {
             c.AddUpdateCMBodyColorFlags(true, false, false, false);
             c.CreateBodyTexture();
         }
+        if (kv.TryGetValue("skinGloss", out val)) {
+            b.skinGlossPower = float.Parse(val, Inv);
+            c.ChangeFaceGlossPower();
+            c.ChangeBodyGlossPower();
+        }
+        if (kv.TryGetValue("skinMetallic", out val)) {
+            b.skinMetallicPower = float.Parse(val, Inv);
+            c.ChangeFaceMetallicPower();
+            c.ChangeBodyMetallicPower();
+        }
 
         bool hairChg = false;
         string[] hairKeys = new string[] { "hairBackId", "hairFrontId", "hairSideId" };
@@ -287,6 +299,11 @@ public sealed partial class FaceLab {
         }
         if (hairChg) {
             c.Reload(true, true, false, true, true);
+        }
+        if (restore != null) {
+            c.ChangeEyesPtn(0, false);
+            c.ChangeEyesOpenMax(1);
+            c.ChangeEyesBlinkFlag(false);
         }
         return AppearRead(c);
     }

@@ -145,7 +145,7 @@ def calibrate_appearance(target_rgb, render_fn, apply_hair=None):
     tcol = sample_photo_colors(target_rgb)
     # Match target photo's real warm golden-ivory skin brightness (without blowing out highlights)
     t_cheek_luma = float(tcol['cheek'] @ np.array([0.299, 0.587, 0.114]))
-    goal_cheek = tcol['cheek'] * min(1.0, 198.0 / max(t_cheek_luma, 1.0))
+    goal_cheek = tcol['cheek'] * min(1.0, 200.0 / max(t_cheek_luma, 1.0))
     # Compute target lip-to-cheek and brow-to-cheek ratios (invariant across exposure)
     lip_ratio = tcol['lip'] / np.maximum(tcol['cheek'], 20.0)
     brow_ratio = tcol['brow'] / np.maximum(tcol['cheek'], 20.0)
@@ -164,7 +164,9 @@ def calibrate_appearance(target_rgb, render_fn, apply_hair=None):
     init_upd = dict(
         moleId=0,
         detailId=14,
-        detailPower=0.45,
+        detailPower=0.20,
+        skinGloss=0.16,
+        skinMetallic=0.0,
         eyeshadowId=0,
         eyeshadowColor=[0.48, 0.35, 0.34, 0.0],
         eyeshadowGloss=0.0,
@@ -174,11 +176,11 @@ def calibrate_appearance(target_rgb, render_fn, apply_hair=None):
         skinColor=[float(cheek_warm[0]), float(cheek_warm[1]), float(cheek_warm[2]), 1.0],
         lipId=4,
         lipColor=[float(lip_init[0]), float(lip_init[1]), float(lip_init[2]), 0.56],
-        lipGloss=0.40,
+        lipGloss=0.25,
         eyebrowId=9,
-        eyebrowColor=[float(brow_init[0]), float(brow_init[1]), float(brow_init[2]), 0.95],
+        eyebrowColor=[float(brow_init[0]), float(brow_init[1]), float(brow_init[2]), 0.98],
         eyelashesId=0,
-        eyelashesColor=[0.04, 0.03, 0.03, 0.98],
+        eyelashesColor=[0.02, 0.02, 0.02, 1.0],
         pupilId=23,
         pupilColor=[float(pupil_init[0]), float(pupil_init[1]), float(pupil_init[2]), 1.0],
         blackId=0,
@@ -186,9 +188,9 @@ def calibrate_appearance(target_rgb, render_fn, apply_hair=None):
         blackW=0.58,
         blackH=0.58,
         hlId=6,
-        hlColor=[1.0, 1.0, 1.0, 0.96],
-        whiteColor=[0.93, 0.93, 0.93, 1.0],
-        whiteShadowScale=0.40,
+        hlColor=[1.0, 1.0, 1.0, 1.0],
+        whiteColor=[0.96, 0.96, 0.96, 1.0],
+        whiteShadowScale=0.24,
     )
     try:
         from .face_metrics import dense_features
@@ -239,7 +241,7 @@ def calibrate_appearance(target_rgb, render_fn, apply_hair=None):
         bc = np.array(cur['eyebrowColor'][:3], dtype=np.float32)
         desired_brow = np.clip(rcol['cheek'] * brow_ratio * 0.65, 14.0, 56.0)
         gain_brow = np.clip(desired_brow / np.maximum(rcol['brow'], 15.0), 0.70, 1.25)
-        bc_new = np.clip(bc * (0.55 * gain_brow + 0.45), 0.03, 0.11)
+        bc_new = np.clip(bc * (0.55 * gain_brow + 0.45), 0.03, 0.10)
         upd['eyebrowColor'] = [float(bc_new[0]), float(bc_new[1]), float(bc_new[2]), 0.98]
 
         cur = set_appear(upd)

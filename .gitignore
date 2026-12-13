@@ -10,6 +10,7 @@ __pycache__/
 *.exe
 *.dll
 *.pdb
+models/*.onnx
 
 # Temp and OS files
 *.log

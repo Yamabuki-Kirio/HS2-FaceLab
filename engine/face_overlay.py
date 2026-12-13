@@ -65,6 +65,20 @@ def warp_photo_to_render(target_rgb, hs2_rgb):
         cv2.fillConvexPoly(tri_mask, np.round(sr_loc).astype(np.int32), 1)
         dst = warped[y0:y1, x0:x1]
         dst[tri_mask > 0] = patch[tri_mask > 0]
+
+    # Low-resolution smart detail sharpening around eyes/nose/mouth when source face is < 260px wide
+    face_px_w = float(np.linalg.norm(pt[454] - pt[234]))
+    if face_px_w < 260.0:
+        detail_m = np.zeros((h, w), dtype=np.float32)
+        for d_idx in ([33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7],
+                      [362, 398, 384, 385, 386, 387, 388, 466, 263, 249, 390, 373, 374, 380, 381, 382],
+                      [98, 97, 2, 326, 327, 278, 344, 440, 4, 220, 115, 48],
+                      [61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146]):
+            cv2.fillPoly(detail_m, [np.round(pr[d_idx]).astype(np.int32)], 1.0)
+        detail_m = cv2.GaussianBlur(cv2.dilate(detail_m, np.ones((7, 7), np.uint8)), (11, 11), 3.0)[..., None]
+        blur_w = cv2.GaussianBlur(warped.astype(np.float32), (0, 0), 1.1)
+        sharp = np.clip(warped.astype(np.float32) + 0.32 * (warped.astype(np.float32) - blur_w), 0.0, 255.0)
+        warped = np.round(warped.astype(np.float32) * (1.0 - detail_m) + sharp * detail_m).astype(np.uint8)
     return warped, pr
 
 
@@ -137,12 +151,23 @@ def match_skin_lab_global(warped_rgb, hs2_rgb, pr, mode='over', skin_color=None)
     gain_b = float(np.clip(r_std[2] / w_std[2], 0.78, 1.04))
 
     out_lab = np.empty_like(w_lab)
-    out_lab[..., 0] = (w_lab[..., 0] - w_med[0]) * gain_L + r_med[0]
-    # Compress specular nose-bridge/cheek peaks so FaceOver doesn't double HS2 specular shine
+    out_lab[..., 0] = (w_lab[..., 0] - w_med[0]) * gain_L + r_med[0] + 4.0
+    # Matte specular compression matching skinGloss=0.16
     hi = np.maximum(0.0, out_lab[..., 0] - (r_med[0] + 10.0))
-    out_lab[..., 0] = np.clip(out_lab[..., 0] - 0.55 * hi, 0.0, 255.0)
+    out_lab[..., 0] = np.clip(out_lab[..., 0] - 0.60 * hi, 0.0, 255.0)
     out_lab[..., 1] = np.clip((w_lab[..., 1] - w_med[1]) * gain_a + r_med[1], 0.0, 255.0)
     out_lab[..., 2] = np.clip((w_lab[..., 2] - w_med[2]) * gain_b + r_med[2], 0.0, 255.0)
+
+    # Suppress reddish under-eye crescent so HS2 lower eyelid detail doesn't double into red puffy bags
+    undereye = np.zeros((h, w), dtype=np.float32)
+    for lo_idx in ([33, 7, 163, 144, 145, 153, 154, 155, 133],
+                   [263, 249, 390, 373, 374, 380, 381, 382, 362]):
+        pts_u = np.round(pr[lo_idx] + np.array([0.0, 8.0], dtype=np.float32)).astype(np.int32)
+        cv2.polylines(undereye, [pts_u], False, 1.0, thickness=8)
+    undereye = cv2.GaussianBlur(undereye, (15, 15), 4.5)
+    red_ex = np.maximum(0.0, out_lab[..., 1] - r_med[1])
+    out_lab[..., 1] = np.clip(out_lab[..., 1] - 0.48 * undereye * red_ex, 0.0, 255.0)
+
     out_rgb = cv2.cvtColor(np.round(out_lab).astype(np.uint8), cv2.COLOR_LAB2RGB).astype(np.float32)
 
     if mode == 'under' and skin_color is not None:
@@ -163,7 +188,8 @@ def build_core_mask(warped_rgb, pr, mask_style='core', include_brows=True):
         brow_arc[1:-1, 1] -= 7.0
         top_poly = brow_arc
     else:
-        top_poly = pr[[162, 139, 70, 53, 52, 65, 55, 8, 285, 295, 282, 283, 300, 368, 389]]
+        # Strictly follow upper-eyelid crease below eyebrow hair so brow shadow never bleeds into FaceOver
+        top_poly = pr[[226, 247, 223, 222, 221, 189, 8, 413, 441, 442, 443, 467, 446]]
 
     jaw_arc = pr[[356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127]]
     poly = np.vstack([top_poly, jaw_arc])
@@ -176,7 +202,7 @@ def build_core_mask(warped_rgb, pr, mask_style='core', include_brows=True):
         yy = np.arange(h, dtype=np.float32)[:, None]
         mask *= np.clip((y_cut - yy) / 22.0, 0.0, 1.0)
 
-    mask = cv2.GaussianBlur(mask, (31, 31), 10.5)
+    mask = cv2.GaussianBlur(mask, (23, 23), 7.5)
 
     # Cut out eyeball openings strictly + thin 1px inner lip-parting seam only (preserving whole lips & Cupid's bow!)
     cut = np.ones((h, w), dtype=np.float32)

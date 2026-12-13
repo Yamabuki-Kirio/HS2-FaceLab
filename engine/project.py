@@ -108,13 +108,23 @@ class Project:
         path.rename(dest)
         score=None
         features=None
+        id_sim=None
         try:
-            _,f,m=analyze(image(dest))
+            dest_rgb=image(dest)
+            _,f,m=analyze(dest_rgb)
             if m['reliable']:features=f.tolist()
             if m['reliable'] and 'target' in self.data:score=fit.loss(f,self.data['target'])
+            if (self.folder/'target.png').exists():
+                from . import identity
+                if identity.available():
+                    if not hasattr(self,'_emb_t'):
+                        self._emb_t=identity.embedding(image(self.folder/'target.png'))
+                    if self._emb_t is not None:
+                        id_sim=identity.cosine(identity.embedding(dest_rgb),self._emb_t)
         except ValueError:pass
         rec=dict(id=i,parents=parents,values=x.tolist(),extras=z_arr.tolist(),hash=digest(dest),seed=seed,
             template=self.data['template'],label=label,error=score,features=features)
+        if id_sim is not None:rec['idSim']=round(float(id_sim),4)
         if abmx30 is not None:rec['abmx30']={k:np.asarray(v,dtype=np.float32).tolist() for k,v in abmx30.items()}
         if appear is not None:rec['appear']=appear
         if overlay is not None:rec['overlay']=overlay
@@ -177,6 +187,18 @@ class Project:
                     zbase[:5]=z_brow[:5]
                     appear_base['eyebrowLayout']=[float(v) for v in zbase[:4]]
                     appear_base['eyebrowTilt']=float(zbase[4])
+                    appear_base=appearance.set_appear(appear_base)
+                    face_v2.apply_face_abmx(abmx30_base)
+                    self.report('正在执行 SFace 3D 身份深度闭环优化')
+                    best,abmx30_base,id_info=face_v2.optimize_identity_3d(
+                        target_rgb,
+                        best,
+                        abmx30_base,
+                        np.array(s1_info['s0'],dtype=np.float32),
+                        lambda idx,s,ab:(self.check(),face_v2.apply_face_abmx(ab),maker.render('id2_'+uid(),s,.25))[2],
+                        max_evals=18,
+                    )
+                    if id_info:self.data['id_opt']=id_info
                     appear_base=appearance.set_appear({**appear_base,**orig_hair})
                     face_v2.apply_face_abmx(abmx30_base)
                 else:

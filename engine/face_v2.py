@@ -240,3 +240,105 @@ def fit_bone_structure(target_rgb, template_59, prof, render_fn, bone_strength=0
         history=history,
         best_loss=best_loss,
     )
+
+
+_IDENTITY_BLOCKS = [
+    ('眼裂睁开度', [22, 25], (), 0.10),
+    ('眼角倾角', [23, 24, 29, 30], (), 0.09),
+    ('眼窝深浅距', [19, 20, 21], (), 0.08),
+    ('山根鼻梁立体', [32, 33, 34, 38, 39], (), 0.10),
+    ('鼻头鼻翼形态', [40, 42, 44, 46], [('cf_J_Nose_tip', None, 0, 0.07), ('cf_J_Nose_tip', None, 1, 0.07)], 0.10),
+    ('嘴宽紧凑度', [48, 50], (), 0.10),
+    ('上下唇厚平衡', [49, 51, 52], [('cf_J_Mouthup', None, 1, 0.08)], 0.10),
+    ('苹果肌面颊', [14, 15, 16, 17, 18], [('cf_J_CheekLow_L', 'cf_J_CheekLow_R', 0, 0.07)], 0.09),
+    ('下颌线条', [0, 4, 5, 6], (), 0.09),
+    ('下巴立体弧度', [7, 8, 9, 10, 11, 12], [('cf_J_ChinTip_s', None, 1, 0.07)], 0.09),
+]
+
+
+def optimize_identity_3d(target_rgb, init_sliders, init_abmx, s0, render_fn, max_evals=24):
+    """Perceptual SFace + geometry coordinate search over 3D depth/contour blocks invisible to 2D points."""
+    from . import identity
+    emb_t = identity.embedding(target_rgb)
+    if emb_t is None:
+        return init_sliders.copy(), {k: v.copy() for k, v in init_abmx.items()}, {}
+
+    f_t = dense_features(target_rgb)
+
+    def evaluate(idx, s, ab):
+        p = render_fn(idx, s, ab)
+        r_rgb = image(p)
+        emb_r = identity.embedding(r_rgb)
+        if emb_r is None:
+            return -10.0, 0.0, 9.9
+        sim = float(identity.cosine(emb_r, emb_t))
+        try:
+            fr = dense_features(r_rgb)
+            g = dense_loss(fr, f_t)
+            lip_diff = abs(float(fr[23] - f_t[23])) / 0.14
+        except ValueError:
+            g, lip_diff = 2.0, 1.0
+        obj = sim - 0.12 * g - 0.06 * lip_diff
+        return obj, sim, g
+
+    best_s = init_sliders.copy()
+    best_ab = {k: v.copy() for k, v in init_abmx.items()}
+    evals = 0
+    best_obj, init_sim, init_geom = evaluate(evals, best_s, best_ab)
+    best_sim = init_sim
+    best_geom = init_geom
+    evals += 1
+    winning = []
+
+    def try_step(s_base, ab_base, name, n_idxs, ab_specs, scale):
+        nonlocal evals
+        cand_s = s_base.copy()
+        cand_ab = {k: v.copy() for k, v in ab_base.items()}
+        for idx in n_idxs:
+            lo = max(0.04, float(s0[idx]) - 0.30)
+            hi = min(0.96, float(s0[idx]) + 0.30)
+            cand_s[idx] = float(np.clip(cand_s[idx] + scale, lo, hi))
+        for bone, twin, off, stp in ab_specs:
+            b_lo, b_hi = (0.72, 1.32) if off < 4 else (-0.05, 0.05)
+            nv = float(np.clip(cand_ab[bone][off] + (scale / 0.10) * stp, b_lo, b_hi))
+            cand_ab[bone][off] = nv
+            if twin:
+                cand_ab[twin][off] = nv
+        obj, sim, geom = evaluate(evals, cand_s, cand_ab)
+        evals += 1
+        return obj, sim, geom, cand_s, cand_ab
+
+    # Pass 1: coarse 3D coordinate directions
+    for name, n_idxs, ab_specs, step in _IDENTITY_BLOCKS:
+        if evals >= max_evals:
+            break
+        o_p, s_p, g_p, cs_p, ca_p = try_step(best_s, best_ab, name, n_idxs, ab_specs, +step)
+        if o_p > best_obj + 0.0015:
+            best_obj, best_sim, best_geom, best_s, best_ab = o_p, s_p, g_p, cs_p, ca_p
+            winning.append((name, +step, o_p, s_p))
+            continue
+        if evals >= max_evals:
+            break
+        o_m, s_m, g_m, cs_m, ca_m = try_step(best_s, best_ab, name, n_idxs, ab_specs, -step)
+        if o_m > best_obj + 0.0015:
+            best_obj, best_sim, best_geom, best_s, best_ab = o_m, s_m, g_m, cs_m, ca_m
+            winning.append((name, -step, o_m, s_m))
+
+    # Pass 2: 0.5x fine pass on winning directions if budget remains
+    win_names = {w[0]: (w[1] > 0) for w in winning}
+    for name, n_idxs, ab_specs, step in _IDENTITY_BLOCKS:
+        if evals >= max_evals or name not in win_names:
+            continue
+        sgn = +1.0 if win_names[name] else -1.0
+        o_f, s_f, g_f, cs_f, ca_f = try_step(best_s, best_ab, name, n_idxs, ab_specs, sgn * 0.5 * step)
+        if o_f > best_obj + 0.001:
+            best_obj, best_sim, best_geom, best_s, best_ab = o_f, s_f, g_f, cs_f, ca_f
+
+    return best_s, best_ab, dict(
+        before_sim=init_sim,
+        after_sim=best_sim,
+        before_geom=init_geom,
+        after_geom=best_geom,
+        evals=evals,
+        improvements=[w[0] for w in winning],
+    )

@@ -9,6 +9,7 @@ from PyQt5.QtWidgets import (QApplication,QWidget,QHBoxLayout,QVBoxLayout,QGridL
 from engine.project import Project,WORK,PROJECTS,validate
 from engine.maker import request
 from engine.regions import GROUPS
+from engine.split_view import SplitTile,aligned_pixmap
 from review import Review
 from PyQt5.QtWidgets import QScrollArea
 from tools.client import ready
@@ -91,6 +92,11 @@ class Window(QWidget):
         self.zoom=QCheckBox('放大眼部')
         self.zoom.toggled.connect(self.refresh)
         top.addWidget(self.zoom)
+        self.hoverSplit=QCheckBox('悬停半脸对比')
+        self.hoverSplit.setChecked(True)
+        self.hoverSplit.setToolTip('鼠标悬停到候选格上时，显示 1:1 瞳距对齐的左照片/右模型对比（左右滑动控制分界线）')
+        self.hoverSplit.toggled.connect(self.refresh)
+        top.addWidget(self.hoverSplit)
         self.compare=self.btn(top,'重载对比',self.review)
         self.fde=self.btn(top,'添加 FDE 对照卡',self.add_reference)
         self.btn(top,'打开项目',self.open)
@@ -153,7 +159,7 @@ class Window(QWidget):
         body.addLayout(self.grid,1)
         self.tiles=[]
         for i in range(9):
-            t=QToolButton()
+            t=SplitTile()
             t.setCheckable(True)
             t.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
             t.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Ignored)
@@ -354,22 +360,29 @@ class Window(QWidget):
         if idle and r:self.status.setText('已载入项目 · '+p.folder.name)
         self.title.setText(('第 %d 轮   /   已选 %d'%(r['depth'],len(r['selected']))) if r else 'HS2   /   正脸优选')
         self.summary.setText(('眼部专调 · 深棕虹膜' if p.data.get('eye_template') else '人工对照' if p.data['manual'] else ('FDE + 渲染反馈' if p.data.get('calibrated') else 'FDE 初始预测'))+('   ·   %d MiB'%r['peakMiB'] if r['peakMiB'] else '') if r else '')
+        t_pix=aligned_pixmap(self.photo,512,self.zoom.isChecked()) if (self.photo and Path(self.photo).exists() and self.hoverSplit.isChecked()) else None
         for k,t in enumerate(self.tiles):
             t.setEnabled(bool(idle and r))
             if not r:
                 t.setIcon(QIcon())
                 t.setText('%02d'%(k+1))
                 t.setChecked(False)
+                t.set_split_pixmaps(None,None,False)
                 continue
             i=r['ids'][k]
-            pix=QPixmap(str(p.preview(i)))
+            p_img=p.preview(i)
+            pix=QPixmap(str(p_img))
             if self.zoom.isChecked():pix=pix.copy(135,140,242,200)
             t.setIcon(QIcon(pix))
+            c_pix=aligned_pixmap(p_img,512,self.zoom.isChecked()) if t_pix else None
+            t.set_split_pixmaps(t_pix,c_pix,enabled=bool(t_pix and c_pix))
             t.setChecked(i in r['selected'])
-            tag=('首选' if r['selected'] and r['selected'][0]==i else ('已选' if t.isChecked() else p.item(i)['label']))
-            t.setText('%02d   %s'%(k+1,('✓ '+p.item(i)['label']) if tag=='首选' else tag))
             c=p.item(i)
+            sim_tag=(' · %.0f%%'%(c['idSim']*100)) if 'idSim' in c else ''
+            tag=('首选' if r['selected'] and r['selected'][0]==i else ('已选' if t.isChecked() else c['label']))
+            t.setText('%02d   %s%s'%(k+1,('✓ '+c['label']) if tag=='首选' else tag,sim_tag if tag not in ('首选','已选') else ''))
             text=c['label']+' · '+i
+            if 'idSim' in c:text+='\nSFace 身份相似度 %.1f%%'%(c['idSim']*100)
             if 'iris' in c:text+='\n虹膜上下 %.3f  宽度 %.3f'%tuple(c['iris'])
             if 'detailError' in c:text+='\n眼睑 %.3f  虹膜 %.3f  眉毛 %.3f'%tuple(c['detailError'])
             t.setToolTip(text)

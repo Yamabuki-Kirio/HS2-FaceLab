@@ -3,6 +3,7 @@ from PyQt5.QtWidgets import QDialog,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,Q
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QPixmap
 from engine.project import digest
+from engine.split_view import SplitLabel,aligned_pixmap
 import os
 
 class Review(QDialog):
@@ -60,19 +61,25 @@ class Review(QDialog):
         self.choice.addItems(['尚未评价']+[c[0]+'更像' for c in columns[1:]]+['都不像','难以判断'])
         self.choice.setCurrentText(e.get('verdict','尚未评价'))
         self.feedback.setText(e.get('feedback',''))
-        for title,path in columns:
+        t_pix=aligned_pixmap(p.folder/'target.png',512,False)
+        for idx,(title,path) in enumerate(columns):
             from PyQt5.QtWidgets import QWidget
             box=QWidget()
             col=QVBoxLayout(box)
             col.setContentsMargins(0,8,0,8)
-            face=QLabel()
+            if idx>0 and t_pix:
+                c_pix=aligned_pixmap(path,512,False)
+                face=SplitLabel(t_pix,c_pix)
+                face.setToolTip('鼠标悬停并左右滑动：1:1 瞳距对齐对比原照片与模型')
+            else:
+                face=QLabel()
             face.setAlignment(Qt.AlignCenter)
             face.setFixedSize(side,side)
             face.setPixmap(QPixmap(str(path)).scaled(side,side,Qt.KeepAspectRatio,Qt.SmoothTransformation))
             col.addWidget(face)
             col.addWidget(QLabel(title,alignment=Qt.AlignCenter))
             self.pics.addWidget(box)
-        self.note.setText('重载与所选预览的面部像素平均差 %.3f / 255。该值只检查导出一致性，长相由你判断。'%e['mae'])
+        self.note.setText('重载与所选预览的面部像素平均差 %.3f / 255（悬停右侧对比图可左右滑帘对照原照片）。该值只检查导出一致性，长相由你判断。'%e['mae'])
     def save(self):
         e=self.items[self.pick.currentIndex()]
         e.update(verdict=self.choice.currentText(),feedback=self.feedback.text())
