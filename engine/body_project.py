@@ -55,12 +55,15 @@ def _strip_null_ext(obj):
     return obj
 
 
-def _apply_delta(base_b, delta_map, allowed):
+def _apply_delta(base_b, delta_map, allowed, has_side=False, clothed_loose=False):
     y = base_b.copy()
     aset = set(allowed)
     for idx, d in delta_map.items():
         if idx in aset:
-            y[idx] = float(np.clip(y[idx] + d, -0.15, 1.15))
+            y[idx] = float(y[idx] + d)
+    clamped = body_fit.clamp_body_sliders(y, has_side=has_side, b_anchor=base_b, clothed_loose=clothed_loose)
+    for idx in aset:
+        y[idx] = clamped[idx]
     return y
 
 
@@ -288,11 +291,13 @@ class BodyProject:
                         ps = body_maker.body_capture(f'bfit_s_{uid()}', yaw=90.0) if need_side else None
                         return pf, ps
 
+                    clothed_loose = bool(mf.get('clothed_loose', False))
                     best_b, best_a, best_meas, best_err, hist = body_fit.optimize_body(
                         b0, a0, target_cm, f_goal, w_f, prof, render_cb, body_maker.solve_height,
                         locks=locks, s_goal=s_goal, w_s=w_s, use_abmx=abmx, iterations=4,
+                        clothed_loose=clothed_loose,
                     )
-                    self.data.update(fit=hist, best_error=best_err, calibrated=prof is not None)
+                    self.data.update(fit=hist, best_error=best_err, calibrated=prof is not None, clothed_loose=clothed_loose)
                 leader = None
             else:
                 leader = selected[0] if selected and not explore else prev['best']
@@ -327,7 +332,11 @@ class BodyProject:
                     parents = []
                 elif not prev and k - 1 < len(presets):
                     label, dmap = presets[k - 1]
-                    cand_b = _apply_delta(best_b, dmap, allowed)
+                    cand_b = _apply_delta(
+                        best_b, dmap, allowed,
+                        has_side=bool(self.data.get('has_side')),
+                        clothed_loose=bool(self.data.get('clothed_loose', False)),
+                    )
                     cand_a = best_a.copy()
                     parents = []
                 else:
@@ -345,7 +354,13 @@ class BodyProject:
                         sigma = 0.20 if (explore or k == 8) else (0.07 if k <= 4 else 0.13)
                         cand_b = best_b.copy()
                         for idx in allowed:
-                            cand_b[idx] = float(np.clip(cand_b[idx] + rng.normal(0.0, sigma), -0.15, 1.15))
+                            cand_b[idx] = float(cand_b[idx] + rng.normal(0.0, sigma))
+                        cand_b = body_fit.clamp_body_sliders(
+                            cand_b,
+                            has_side=bool(self.data.get('has_side')),
+                            b_anchor=best_b,
+                            clothed_loose=bool(self.data.get('clothed_loose', False)),
+                        )
                         cand_a = best_a.copy()
                         if abmx:
                             for gi in range(5):
@@ -354,8 +369,7 @@ class BodyProject:
                         label = '大幅探索' if (explore or k == 8) else ('微调' if sigma <= 0.08 else '中幅变化')
                         parents = [leader] if leader else []
 
-                    if leader:
-                        cand_b = body_fit.inherit_body(cand_b, best_b, locks)
+                    cand_b = body_fit.inherit_body(cand_b, best_b, locks)
 
                 cid = self._capture_candidate(
                     cand_b, cand_a, parents, seed, label,

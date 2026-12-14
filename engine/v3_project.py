@@ -420,6 +420,7 @@ def run_overlay_stage(proj, weights=None):
         bu_rec = _copy_asset(brow_u, proj.folder, 'brow_u') if brow_u else None
         ap_lip = dict(ap_use, lipGloss=0.30)
         ids, peak = [], []
+        face_overlay.set_overlay(None, mode='over')
         c0 = proj.capture(x, [parent], seed, '0% 无贴图', z, abmx30=ab_use, appear=ap_use, overlay=None, eye_under=eu_rec, brow_under=bu_rec, headscale=hs)
         sc0 = v3_scoring.decomposed_scores(target_rgb, image(proj.folder / f'{c0}.png'), hair_prof)
         proj.item(c0)['v3Scores'] = sc0
@@ -466,9 +467,21 @@ def run_auto_pipeline(proj, toggles=None, weights=None):
     if not proj.current:
         proj.report('V3 自动流程 · 第 1 步 骨相与基础妆容')
         proj.advance(explore=False, locks=(), abmx=False)
+        if not proj.current.get('selected'):
+            best_seed = max(
+                proj.current['ids'],
+                key=lambda ci: (proj.item(ci).get('idSim') or 0.0) - 0.15 * (proj.item(ci).get('error') or 1.0),
+            )
+            proj.select([best_seed])
         if proj.data.get('head_id') in (1, 2):
             proj.advance_deep_refine()
         record_checkpoint(proj, 'bones', proj.current['selected'][0], proj.data['cursor'])
+    if proj.current and not proj.current.get('selected'):
+        best_seed = max(
+            proj.current['ids'],
+            key=lambda ci: (proj.item(ci).get('idSim') or 0.0) - 0.15 * (proj.item(ci).get('error') or 1.0),
+        )
+        proj.select([best_seed])
 
     if tg.get('eyes', True) and 'eyes' not in done_stages:
         run_eyes_stage(proj, freeze_bones=bool(tg.get('bones_locked', True)))
@@ -515,8 +528,9 @@ def capture_angles(proj, cid):
     return res
 
 
-def merge_body(proj, cid, body_photo, height_cm, side_photo=None, abmx=False):
+def merge_body(proj, cid, body_photo, height_cm, side_photo=None, abmx=False, calibrate_proportions=True):
     from .body_project import BodyProject
+    from . import body_fit, body_maker
     proj.report('身材融合 · 正在导出当前 V3 脸部人物卡')
     face_card = proj.export(cid)
     proj.report('身材融合 · 正在创建身材拟合项目')
@@ -525,6 +539,32 @@ def merge_body(proj, cid, body_photo, height_cm, side_photo=None, abmx=False):
     bp.cancel = proj.cancel
     bp.advance(locks=('头身比',), abmx=abmx)
     best_b = bp.current['ids'][0]
+    if calibrate_proportions:
+        proj.report('全身视觉比例校正 · 正在联调头肩比、肩颈过渡与四肢协调性')
+        cand = bp.item(best_b)
+        b_raw = np.array(cand['body'], dtype=np.float32)
+        a_raw = np.array(cand['abmx'], dtype=np.float32)
+        t_body_rgb = image(bp.folder / 'target.png')
+        with body_maker.body_session(bp.template(), hide_clothes=True):
+            def _rb(tag, bc, ac):
+                return body_maker.body_render(tag, bc, ac, yaw=0.0, delay=0.22)
+
+            def _rc(tag, bc, ac):
+                body_maker.body_clothes(False)
+                time.sleep(0.25)
+                p = body_maker.body_render(tag, bc, ac, yaw=0.0, delay=0.25)
+                body_maker.body_clothes(True)
+                time.sleep(0.22)
+                return p
+
+            b_cal, meas_cal, cal_diag = body_fit.calibrate_merged_proportions(
+                t_body_rgb, b_raw, a_raw, float(height_cm),
+                _rb, _rc, body_maker.solve_height,
+            )
+        cand['body'] = b_cal.tolist()
+        cand['measure'] = meas_cal
+        bp.data['post_merge_cal'] = cal_diag
+        bp.save()
     unified_card = bp.export(best_b)
     dst = proj.folder / 'exports' / f'unified_{unified_card.name}'
     dst.parent.mkdir(exist_ok=True)

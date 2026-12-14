@@ -350,20 +350,25 @@ def _hair_combo_score(target_prof, cand_rgb, emb_t):
         col_diff = float(np.linalg.norm(np.array(cp['hair_rgb'], np.float32) - np.array(target_prof['hair_rgb'], np.float32)))
         hair_col_match = 1.0 - min(1.0, col_diff / 85.0)
         eye_occ_pen = max(0.0, float(cp.get('eye_occ', 0.0)) - float(target_prof.get('eye_occ', 0.0)) - 0.025)
+        t_fo_mid = float(target_prof.get('forehead_occ', [0.5, 0.5, 0.5])[1])
+        c_fo_mid = float(cp.get('forehead_occ', [0.5, 0.5, 0.5])[1])
+        t_fd_mid = float(target_prof.get('forehead_density', [0.5, 0.5, 0.5])[1])
+        center_occ_pen = (0.22 * max(0.0, c_fo_mid - 0.25)) if (t_fo_mid < 0.25 and t_fd_mid < 0.08 and c_fo_mid > 0.32) else 0.0
     except ValueError:
-        iou, fh_match, brow_match, hair_col_match, dither_pen, tie_dot_pen, low_pen, neck_gap_pen, eye_occ_pen = 0.0, 0.0, 0.0, 0.0, 0.1, 0.0, 0.2, 0.2, 0.05
+        iou, fh_match, brow_match, hair_col_match, dither_pen, tie_dot_pen, low_pen, neck_gap_pen, eye_occ_pen, center_occ_pen = 0.0, 0.0, 0.0, 0.0, 0.1, 0.0, 0.2, 0.2, 0.05, 0.0
     obj = (
-        0.45 * float(ds['ensemble'])
-        + 0.14 * eye_reg
-        + 0.13 * iou
-        + 0.11 * fh_match
-        + 0.10 * brow_match
-        + 0.07 * hair_col_match
+        0.28 * float(ds['ensemble'])
+        + 0.12 * eye_reg
+        + 0.17 * iou
+        + 0.18 * fh_match
+        + 0.15 * brow_match
+        + 0.10 * hair_col_match
         - 0.14 * neck_gap_pen
         - 0.12 * dither_pen
         - tie_dot_pen
         - 0.06 * low_pen
         - 0.24 * eye_occ_pen
+        - center_occ_pen
     )
     return obj, ds, iou, fh_match
 
@@ -437,8 +442,14 @@ def optimize_head_hair_live(
     seed_ap['hairSmoothness'] = prof['hair_smoothness_init']
     seed_ap['hairMetallic'] = 0.02
     seed_ap['hairSpecular'] = [0.10, 0.09, 0.09, 1.0]
+    hcol_dist = float(np.linalg.norm(
+        np.array(best_ap.get('hairColor', [0.3, 0.3, 0.3])[:3], np.float32)
+        - np.array(prof['hair_color_01'][:3], np.float32)
+    ))
     o, ds, _, _ = eval_hair('photo_col', seed_ap, best_headscale)
-    if o >= best_obj - 0.002 and ds['ensemble'] >= best_ds['ensemble'] - 0.003:
+    if (hcol_dist > 0.12 and ds['ensemble'] >= best_ds['ensemble'] - 0.045) or (
+        o >= best_obj - 0.002 and ds['ensemble'] >= best_ds['ensemble'] - 0.015
+    ):
         best_obj, best_ds, best_ap = o, ds, seed_ap
         changes.append('hairColor_init')
 
@@ -457,7 +468,7 @@ def optimize_head_hair_live(
             continue
         o, ds, _, _ = eval_hair(f'back_{hid}', cand, best_headscale)
         back_scores.append((o, int(hid)))
-        if o > best_obj + 0.0012 and ds['ensemble'] >= best_ds['ensemble'] - 0.005:
+        if o > best_obj + 0.0012 and ds['ensemble'] >= best_ds['ensemble'] - 0.035:
             best_obj, best_ds, best_ap = o, ds, cand
             changes.append(f'back={hid}')
 
@@ -474,7 +485,7 @@ def optimize_head_hair_live(
             continue
         o, ds, _, _ = eval_hair(f'front_{hid}', cand, best_headscale)
         front_scores.append((o, int(hid)))
-        if o > best_obj + 0.0012 and ds['ensemble'] >= best_ds['ensemble'] - 0.005:
+        if o > best_obj + 0.0012 and ds['ensemble'] >= best_ds['ensemble'] - 0.035:
             best_obj, best_ds, best_ap = o, ds, cand
             changes.append(f'front={hid}')
 
@@ -489,7 +500,7 @@ def optimize_head_hair_live(
             evaluated_combos.add(combo)
             cand = dict(best_ap, hairBackId=int(bid), hairFrontId=int(fid))
             o, ds, _, _ = eval_hair(f'pair_{bid}_{fid}', cand, best_headscale)
-            if o > best_obj + 0.0012 and ds['ensemble'] >= best_ds['ensemble'] - 0.004:
+            if o > best_obj + 0.0012 and ds['ensemble'] >= best_ds['ensemble'] - 0.035:
                 best_obj, best_ds, best_ap = o, ds, cand
                 changes.append(f'pair={bid}+{fid}')
 
@@ -501,7 +512,7 @@ def optimize_head_hair_live(
             continue
         cand = dict(best_ap, hairSideId=int(hid))
         o, ds, _, _ = eval_hair(f'side_{hid}', cand, best_headscale)
-        if o > best_obj + 0.0010 and ds['ensemble'] >= best_ds['ensemble'] - 0.004:
+        if o > best_obj + 0.0010 and ds['ensemble'] >= best_ds['ensemble'] - 0.035:
             best_obj, best_ds, best_ap = o, ds, cand
             changes.append(f'side={hid}')
 
@@ -566,7 +577,7 @@ def optimize_head_hair_live(
         nhc = [round(float(np.clip(x * mult, 0.015, 0.92)), 4) for x in base_hc] + [1.0]
         cand = dict(best_ap, hairColor=nhc)
         o, ds, _, _ = eval_hair(f'hcol_{int(mult*100)}', cand, best_headscale)
-        if o > best_obj + 0.0006 and ds['ensemble'] >= best_ds['ensemble'] - 0.001:
+        if o > best_obj + 0.0006 and ds['ensemble'] >= best_ds['ensemble'] - 0.006:
             best_obj, best_ds, best_ap = o, ds, cand
             changes.append(f'hairCol*{mult:.2f}')
 

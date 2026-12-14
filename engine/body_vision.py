@@ -1,7 +1,7 @@
 """Lightweight CPU body-proportion analyzer using MediaPipe Pose + segmentation."""
 import cv2
 import numpy as np
-from .vision import image, mp
+from .vision import image, mp, detectors
 
 BODY_FEATURES = [
     '肩骨宽', '肩外宽', '颈宽', '上胸宽', '下胸宽',
@@ -146,6 +146,59 @@ def _slice_perp(mask, pa, pb, frac, max_pos, max_neg):
     return width, tuple(np.round(p1).astype(int)), tuple(np.round(p2).astype(int))
 
 
+def _head_landmarks_and_skin(rgb_r, pts_r, mask, torso_len):
+    """Locate chin & cheekbone width on a scaled head crop + sample central face skin LAB median."""
+    h, w = rgb_r.shape[:2]
+    nose = pts_r[0]
+    eye_y = float(min(pts_r[2, 1], pts_r[5, 1])) if min(pts_r[2, 1], pts_r[5, 1]) > 0 else float(nose[1] - 0.08 * torso_len)
+    sh_mid = 0.5 * (pts_r[11] + pts_r[12])
+
+    hx0 = max(0, int(round(nose[0] - 0.42 * torso_len)))
+    hx1 = min(w, int(round(nose[0] + 0.42 * torso_len)))
+    hy0 = max(0, int(round(eye_y - 0.52 * torso_len)))
+    hy1 = min(h, int(round(eye_y + 0.58 * torso_len)))
+
+    chin_y = None
+    face_w = None
+    skin_pts = None
+    if hx1 - hx0 >= 24 and hy1 - hy0 >= 24:
+        crop = rgb_r[hy0:hy1, hx0:hx1]
+        up = cv2.resize(crop, (256, 256), interpolation=cv2.INTER_LINEAR)
+        res_f = detectors()[1].process(up).multi_face_landmarks or []
+        if res_f:
+            lm_f = res_f[0].landmark
+            sx = (hx1 - hx0) / 256.0
+            sy = (hy1 - hy0) / 256.0
+            pts_f = np.array([(hx0 + q.x * 256.0 * sx, hy0 + q.y * 256.0 * sy) for q in lm_f], dtype=np.float32)
+            chin_cand = float(pts_f[152, 1])
+            fw_cand = float(np.linalg.norm(pts_f[454] - pts_f[234]))
+            if nose[1] < chin_cand < sh_mid[1] + 0.15 * torso_len and fw_cand > 8.0:
+                chin_y = chin_cand
+                face_w = fw_cand
+                skin_pts = pts_f[[50, 280, 425, 205]]
+
+    if chin_y is None:
+        m_y = 0.5 * (float(pts_r[9, 1]) + float(pts_r[10, 1])) if min(pts_r[9, 1], pts_r[10, 1]) > 0 else float(nose[1] + 0.12 * torso_len)
+        chin_y = float(min(sh_mid[1] - 0.05 * torso_len, nose[1] + max(1.9 * max(m_y - nose[1], 0.08 * torso_len), 0.18 * torso_len)))
+
+    lab = cv2.cvtColor(rgb_r, cv2.COLOR_RGB2LAB).astype(np.float32)
+    skin_mask_roi = np.zeros((h, w), dtype=np.uint8)
+    if skin_pts is not None:
+        cv2.fillPoly(skin_mask_roi, [np.round(skin_pts).astype(np.int32)], 1)
+    else:
+        rx = max(3, int(round(0.08 * torso_len)))
+        cy0 = int(np.clip(round(eye_y + 0.05 * torso_len), 0, h - 1))
+        cy1 = int(np.clip(round(chin_y - 0.08 * torso_len), cy0 + 1, h))
+        cx0 = max(0, int(round(nose[0])) - rx)
+        cx1 = min(w, int(round(nose[0])) + rx + 1)
+        skin_mask_roi[cy0:cy1, cx0:cx1] = 1
+    valid_px = lab[(skin_mask_roi > 0) & (mask > 0)]
+    if len(valid_px) < 12:
+        valid_px = lab[skin_mask_roi > 0]
+    skin_lab_med = np.median(valid_px, axis=0).astype(np.float32) if len(valid_px) else np.array([185.0, 136.0, 140.0], np.float32)
+    return chin_y, face_w, lab, skin_lab_med
+
+
 def _estimate_head_top(mask, pts, torso_len):
     nose = pts[0]
     eye_y = min(pts[2, 1], pts[5, 1]) if min(pts[2, 1], pts[5, 1]) > 0 else nose[1]
@@ -210,10 +263,20 @@ def analyze_front(rgb):
     cx_at = lambda t: float((1.0 - t) * sh_mid[0] + t * hip_mid[0])
     y_at = lambda t: float(sh_mid[1] + t * torso_len)
 
+    chin_y, face_w, lab_r, skin_lab_med = _head_landmarks_and_skin(rgb_r, pts_r, mask, torso_len)
+    dlab = lab_r.astype(np.float32) - np.asarray(skin_lab_med, dtype=np.float32)[None, None, :]
+    dL = np.abs(dlab[:, :, 0])
+    da = np.abs(dlab[:, :, 1])
+    chroma_d = np.hypot(dlab[:, :, 1], dlab[:, :, 2])
+    skin_m = (dL < 44.0) & (da < 7.5) & (chroma_d < 9.5)
+
     lines = []
-    # Neck
+    # Neck (skin-isolated so dark hair draped over neck does not inflate neck_w)
     neck_y = sh_mid[1] - 0.16 * torso_len
     neck_w, n1, n2 = _slice_horiz(mask, barrier, neck_y, 0.5 * (pts_r[0, 0] + sh_mid[0]), 0.45 * sh_dist)
+    skin_neck_w, sn1, sn2 = _slice_horiz((mask & skin_m).astype(np.uint8), barrier, neck_y, 0.5 * (pts_r[0, 0] + sh_mid[0]), 0.42 * sh_dist)
+    if 0.18 * sh_dist <= skin_neck_w <= 0.85 * neck_w:
+        neck_w, n1, n2 = skin_neck_w, sn1, sn2
     lines.append((n1, n2))
 
     # Shoulder outer (allow up to 1.55 * sh_dist total width, no arm barrier)
@@ -296,6 +359,61 @@ def analyze_front(rgb):
     leg_torso = (ankle_y - hip_mid[1]) / S if ankles_ok else 0.0
     head_body = (sh_mid[1] - head_top_y) / S
 
+    # True head & head-shoulder proportions (neck separated from true head height)
+    true_head_h = max(12.0, float(chin_y - head_top_y))
+    neck_len = max(0.0, float(sh_mid[1] - chin_y))
+    eye_y_val = 0.5 * (float(pts_r[2, 1]) + float(pts_r[5, 1])) if min(pts_r[2, 1], pts_r[5, 1]) > 0 else float(pts_r[0, 1] - 0.08 * torso_len)
+    hx_lim = 0.55 * sh_dist
+    vh_widths = []
+    for yy in range(max(0, int(round(eye_y_val - 0.15 * true_head_h))), min(mask.shape[0], int(round(eye_y_val + 0.25 * true_head_h)) + 1)):
+        vw, _, _ = _slice_horiz(mask, empty, yy, pts_r[0, 0], hx_lim)
+        if vw > 6.0:
+            vh_widths.append(vw)
+    visual_head_w = float(max(vh_widths)) if vh_widths else (face_w * 1.25 if face_w else 0.65 * sh_dist)
+    if face_w is None:
+        face_w = 0.74 * visual_head_w
+
+    # Shoulder slope angle (deg, positive = sloping downward outward from neck base to outer shoulder)
+    slopes = []
+    for sgn in (-1.0, 1.0):
+        xi = int(np.clip(round(sh_mid[0] + sgn * 0.48 * sh_dist), 0, mask.shape[1] - 1))
+        xo = int(np.clip(round(sh_mid[0] + sgn * 0.85 * sh_dist), 0, mask.shape[1] - 1))
+        y_top_lo = max(0, int(round(sh_mid[1] - 0.12 * torso_len)))
+        y_top_hi = min(mask.shape[0], int(round(sh_mid[1] + 0.22 * torso_len)))
+        col_i = np.where(mask[y_top_lo:y_top_hi, xi] > 0)[0]
+        col_o = np.where(mask[y_top_lo:y_top_hi, xo] > 0)[0]
+        if len(col_i) and len(col_o):
+            dy = float(col_o[0]) - float(col_i[0])
+            dx = max(float(abs(xo - xi)), 4.0)
+            slopes.append(float(np.degrees(np.arctan2(dy, dx))))
+    shoulder_slope_deg = round(float(np.mean(slopes)), 2) if slopes else 0.0
+
+    proportions = dict(
+        true_head_height_ratio=round(true_head_h / S, 4),
+        neck_to_head_ratio=round(neck_len / true_head_h, 4),
+        visual_head_to_shoulder=round(visual_head_w / max(sh_out_w, 1.0), 4),
+        visual_head_to_sh_bone=round(visual_head_w / max(sh_dist, 1.0), 4),
+        face_to_sh_bone=round(face_w / max(sh_dist, 1.0), 4),
+        face_to_shoulder=round(face_w / max(sh_out_w, 1.0), 4),
+        upper_lower_ratio=round(torso_len / max(ankle_y - hip_mid[1], 1.0), 4) if ankles_ok else 0.0,
+        shoulder_slope_deg=shoulder_slope_deg,
+    )
+
+    # Loose garment detection via skin coverage on central torso vs shoulder/hip/thigh overhang
+    yy_idx = np.arange(mask.shape[0], dtype=np.float32)[:, None]
+    xx_idx = np.arange(mask.shape[1], dtype=np.float32)[None, :]
+    t_row = np.clip((yy_idx - sh_mid[1]) / max(torso_len, 1.0), 0.0, 1.0)
+    cx_row = (1.0 - t_row) * sh_mid[0] + t_row * hip_mid[0]
+    torso_core = (mask > 0) & (yy_idx >= y_at(0.15)) & (yy_idx <= y_at(0.85)) & (np.abs(xx_idx - cx_row) < 0.36 * sh_dist)
+    torso_skin_frac = float(skin_m[torso_core].mean()) if np.any(torso_core) else 0.0
+
+    sh_overhang = sh_out_w / max(sh_dist, 1.0)
+    waist_boxiness = waist_w / max(ub_w, 1e-4)
+    hip_overhang = hip_out_w / max(hip_dist, 1.0)
+    loose_top = bool(torso_skin_frac < 0.22 and (sh_overhang > 1.26 or waist_boxiness > 0.88))
+    loose_bottom = bool(torso_skin_frac < 0.22 and (hip_overhang > 2.22 or (thigh_up_w > 0 and calf_w > 0 and thigh_up_w / calf_w > 2.10)))
+    clothed_loose = bool(loose_top or loose_bottom)
+
     feat = np.array([
         sh_dist / S,
         sh_out_w / S,
@@ -318,7 +436,7 @@ def analyze_front(rgb):
     ], dtype=np.float32)
 
     weights = np.array([
-        1.0, 0.9, 0.65 if neck_w / max(sh_dist, 1.0) < 0.6 else 0.25,
+        1.0, 0.9, 0.65 if neck_w / max(sh_dist, 1.0) < 0.48 else 0.20,
         0.9, 0.9, 1.0, 0.8, 0.95, 1.0, 0.95,
         1.0 if thigh_up_w > 0 else 0.0,
         0.9 if thigh_low_w > 0 else 0.0,
@@ -329,6 +447,15 @@ def analyze_front(rgb):
         0.9 if ankles_ok else 0.0,
         0.8,
     ], dtype=np.float32)
+
+    if loose_top:
+        for idx_g, scale_g, w_g in ((1, 0.86, 0.40), (3, 0.82, 0.22), (4, 0.82, 0.20), (5, 0.80, 0.22), (7, 0.82, 0.22), (14, 0.84, 0.35), (15, 0.86, 0.35)):
+            feat[idx_g] *= scale_g
+            weights[idx_g] = min(float(weights[idx_g]), w_g)
+    if loose_bottom:
+        for idx_g, scale_g, w_g in ((8, 0.86, 0.42), (10, 0.82, 0.38)):
+            feat[idx_g] *= scale_g
+            weights[idx_g] = min(float(weights[idx_g]), w_g)
 
     # Diagnostic overlay
     overlay = rgb_r.copy()
@@ -363,6 +490,11 @@ def analyze_front(rgb):
         scale_px=float(S),
         confidence=float(np.mean(vis[[11, 12, 23, 24]])),
         reliable=bool(yaw_proxy < 0.32 and torso_len >= 40.0),
+        clothed_loose=clothed_loose,
+        loose_top=loose_top,
+        loose_bottom=loose_bottom,
+        torso_skin_frac=round(torso_skin_frac, 3),
+        proportions=proportions,
     )
     return feat, weights, meta, overlay
 
