@@ -116,6 +116,8 @@ def refine_bone_step(sliders, abmx, s0, ab0, f_render, f_target, v_render, v_tar
         for pos, idx in enumerate(active_n):
             lo = max(0.04, float(s0[idx]) - 0.28)
             hi = min(0.96, float(s0[idx]) + 0.28)
+            if idx == 17:
+                hi = min(hi, max(0.68, float(s0[17])))
             y[idx] = float(np.clip(y[idx] + dn[pos], lo, hi))
 
         da = np.clip(d[kn:], -0.12, 0.12) * ab_scales
@@ -145,6 +147,8 @@ def refine_bone_step(sliders, abmx, s0, ab0, f_render, f_target, v_render, v_tar
     for idx in active_n:
         lo = max(0.04, float(s0[idx]) - 0.28)
         hi = min(0.96, float(s0[idx]) + 0.28)
+        if idx == 17:
+            hi = min(hi, max(0.68, float(s0[17])))
         y[idx] = float(np.clip(y[idx] + percep[idx], lo, hi))
 
     return y, ab
@@ -249,8 +253,8 @@ _DEEP_SLIDER_ORDER = [
     35, 39, 46, 44, 45, 32, 33, 36, 37, 38, 40,
     # Mouth (7)
     48, 49, 51, 52, 53, 47, 50,
-    # Contour / Cheeks / Jaw / Chin (11)
-    0, 4, 5, 6, 7, 9, 10, 11, 14, 15, 18,
+    # Contour / Cheeks / Jaw / Chin (12)
+    0, 4, 5, 6, 7, 9, 10, 11, 13, 14, 15, 18,
 ]
 
 _DEEP_ABMX_AXES = [
@@ -272,7 +276,7 @@ _IDENTITY_BLOCKS = [
     ('鼻头鼻翼形态', [40, 42, 44, 46], [('cf_J_Nose_tip', None, 0, 0.07), ('cf_J_Nose_tip', None, 1, 0.07)], 0.10),
     ('嘴宽紧凑度', [48, 50], (), 0.10),
     ('上下唇厚平衡', [49, 51, 52], [('cf_J_Mouthup', None, 1, 0.08)], 0.10),
-    ('苹果肌面颊', [14, 15, 16, 17, 18], [('cf_J_CheekLow_L', 'cf_J_CheekLow_R', 0, 0.07)], 0.09),
+    ('苹果肌面颊', [14, 15, 16, 18], [('cf_J_CheekLow_L', 'cf_J_CheekLow_R', 0, 0.07)], 0.09),
     ('下颌线条', [0, 4, 5, 6], (), 0.09),
     ('下巴立体弧度', [7, 8, 9, 10, 11, 12], [('cf_J_ChinTip_s', None, 1, 0.07)], 0.09),
 ]

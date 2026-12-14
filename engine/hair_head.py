@@ -495,9 +495,19 @@ def _hair_combo_score(target_prof, cand_rgb, emb_t, db_back_ent=None):
         btail_match = 1.0 - min(1.0, abs(c_bt - t_bt) / 0.45)
         hair_len_match = _hair_length_match(target_prof, db_back_ent) if db_back_ent is not None else 0.5
         ear_vis_match = 1.0 - min(1.0, abs(float(cp.get('ear_vis', 0.02)) - float(target_prof.get('ear_vis', 0.02))) / 0.10)
+        t_vp_h = target_prof.get('visual_profile') or {}
+        c_vp_h = cp.get('visual_profile') or {}
+        head_helmet_pen = (
+            0.03 * min(1.0, abs(float(c_vp_h.get('head_area_ipd2', 12.0)) - float(t_vp_h.get('head_area_ipd2', 12.0))) / 4.5)
+            + 0.02 * min(1.0, abs(float(c_vp_h.get('head_w_eye', 3.5)) - float(t_vp_h.get('head_w_eye', 3.5))) / 1.4)
+        ) if (t_vp_h and c_vp_h) else 0.0
+        ue_hair_pen = (
+            0.04 * max(0.0, float(c_vp_h.get('undereye_luma_gap', 0.0)) - float(t_vp_h.get('undereye_luma_gap', 0.0)) - 6.0)
+        ) if (t_vp_h and c_vp_h) else 0.0
     except ValueError:
         iou, fh_match, brow_match, hair_col_match, dither_pen, tie_dot_pen, low_pen, neck_gap_pen, eye_occ_pen, center_occ_pen, cheek_clip_pen, asym_pen = 0.0, 0.0, 0.0, 0.0, 0.1, 0.0, 0.2, 0.2, 0.05, 0.0, 0.0, 0.0
         hairline_h_match, fh_width_match, fh_area_match, fh_taper_match, btail_match, hair_len_match, ear_vis_match = 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5
+        head_helmet_pen, ue_hair_pen = 0.0, 0.0
     obj = (
         0.18 * float(ds['ensemble'])
         + 0.06 * eye_reg
@@ -520,6 +530,8 @@ def _hair_combo_score(target_prof, cand_rgb, emb_t, db_back_ent=None):
         - center_occ_pen
         - cheek_clip_pen
         - asym_pen
+        - head_helmet_pen
+        - ue_hair_pen
     )
     return obj, ds, iou, fh_match
 
@@ -759,10 +771,11 @@ def optimize_head_hair_live(
     base_hs_rgb = image(best_hs_it['path']) if best_hs_it else target_rgb
     best_hs_prop_err, base_hs_vp = _hs_prop_err(base_hs_rgb)
     t_vp_ref = prof.get('visual_profile')
-    base_guard = (
-        visual_audit.compare_visual_profiles(t_vp_ref, base_hs_vp)['scores']['proportion_guard_score']
-        if (t_vp_ref and base_hs_vp) else 0.9
+    base_hs_cmp = (
+        visual_audit.compare_visual_profiles(t_vp_ref, base_hs_vp)
+        if (t_vp_ref and base_hs_vp) else None
     )
+    base_guard = float(base_hs_cmp['scores']['proportion_guard_score']) if base_hs_cmp else 0.9
     sy_cands = (1.00,) if prof.get('crown_cropped', False) else (0.98, 1.00, 1.02)
     for sy in sy_cands:
         for sx in (0.98, 1.00, 1.02):
@@ -774,6 +787,12 @@ def optimize_head_hair_live(
             if t_vp_ref and c_hs_vp:
                 c_cmp = visual_audit.compare_visual_profiles(t_vp_ref, c_hs_vp)
                 if (not c_cmp['proportion_guard_ok']) or (c_cmp['scores']['proportion_guard_score'] < base_guard - 0.015):
+                    continue
+                if base_hs_cmp is not None and (
+                    abs(c_cmp['deltas'].get('jaw_width_ipd', 0.0)) > abs(base_hs_cmp['deltas'].get('jaw_width_ipd', 0.0)) + 0.015
+                    or abs(c_cmp['deltas'].get('mid_cheek_w', 0.0)) > abs(base_hs_cmp['deltas'].get('mid_cheek_w', 0.0)) + 0.018
+                    or abs(c_cmp['deltas'].get('head_area_ipd2', 0.0)) > abs(base_hs_cmp['deltas'].get('head_area_ipd2', 0.0)) + 0.55
+                ):
                     continue
             thr_pe = 0.005 if prof.get('crown_cropped', False) else 0.020
             if pe < best_hs_prop_err - thr_pe and o > best_obj + 0.0005 and ds['ensemble'] >= best_ds['ensemble'] - 0.004:

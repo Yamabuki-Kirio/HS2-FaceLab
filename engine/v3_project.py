@@ -386,7 +386,12 @@ def run_proportion_guard_fix(proj):
         p_base = maker.render(f'v3p_pg_base_{uid()}', x, 0.18)
         c_vp = visual_audit.extract_visual_profile(image(p_base))
         cmp0 = visual_audit.compare_visual_profiles(t_vp, c_vp)
-        if cmp0['proportion_guard_ok']:
+        near_border = bool(
+            abs(float(cmp0['deltas'].get('eye_to_chin', 0.0))) > 0.048
+            or abs(float(cmp0['deltas'].get('mid_third', 0.0))) > 0.040
+            or abs(float(cmp0['deltas'].get('lower_third', 0.0))) > 0.040
+        )
+        if cmp0['proportion_guard_ok'] and (not near_border):
             request('faceoverlay', 'clearall')
             request('headscale', 'reset')
             return parent, dict(skipped=True, guard_ok=True)
@@ -398,13 +403,16 @@ def run_proportion_guard_fix(proj):
         best_gscore = float(cmp0['scores']['proportion_guard_score'])
         changes = []
 
-        # Ordered targeted axes paired with the exact guard delta they govern
+        # Ordered targeted axes paired with the exact guard delta they govern (Assembly-CSharp indices)
         axes = [
-            ('intercanthal', 0.035, 21, -1.0, (0.08, 0.16)),
-            ('eye_width', 0.030, 23, 1.0, (0.08, 0.16)),
-            ('mid_third', 0.045, 20, -1.0, (0.08, 0.16)),
-            ('mid_third', 0.045, 32, 1.0, (0.08, 0.16)),
-            ('lower_third', 0.045, 5, 1.0, (0.08, 0.16)),
+            ('intercanthal', 0.032, 20, -1.0, (0.08, 0.16)),  # ssEyeX
+            ('eye_width', 0.028, 22, 1.0, (0.08, 0.16)),     # ssEyeW
+            ('mid_third', 0.040, 19, -1.0, (0.08, 0.16)),    # ssEyeY
+            ('mid_third', 0.040, 32, 1.0, (0.08, 0.16)),     # ssNoseAllY
+            ('lower_third', 0.040, 6, 1.0, (0.08, 0.16)),    # ssChinY
+            ('lower_third', 0.040, 9, -1.0, (0.08, 0.16)),   # ssChinLowY
+            ('eye_to_chin', 0.048, 11, 1.0, (0.10, 0.20)),   # ssChinTipY
+            ('eye_to_chin', 0.048, 6, 1.0, (0.10, 0.20)),    # ssChinY
         ]
         for key, tol, s_idx, _, steps in axes:
             cur_d = float(best_cmp['deltas'].get(key, 0.0))
@@ -419,14 +427,15 @@ def run_proportion_guard_fix(proj):
                     pr_p = maker.render(f'v3p_pg_{s_idx}_{uid()}', cand_x, 0.16)
                     rr = image(pr_p)
                     ens = float((identity.dual_similarity(identity.dual_embedding(rr), emb_t) or {'ensemble': 0.0})['ensemble'])
-                    if ens < base_ens - 0.015:
-                        continue
                     c_r = visual_audit.compare_visual_profiles(t_vp, visual_audit.extract_visual_profile(rr))
+                    ens_min = base_ens - (0.025 if ((not best_cmp['proportion_guard_ok']) and c_r['proportion_guard_ok']) else 0.015)
+                    if ens < ens_min:
+                        continue
                     new_d = abs(float(c_r['deltas'].get(key, 0.0)))
                     if new_d < abs(float(best_cmp['deltas'].get(key, 0.0))) - 0.004 and float(c_r['scores']['proportion_guard_score']) >= best_gscore - 0.005:
                         best_x, best_cmp, best_gscore = cand_x, c_r, float(c_r['scores']['proportion_guard_score'])
                         changes.append(f's{s_idx}={cand_x[s_idx]:.2f}')
-            if best_cmp['proportion_guard_ok']:
+            if best_cmp['proportion_guard_ok'] and abs(float(best_cmp['deltas'].get('eye_to_chin', 0.0))) <= 0.048:
                 break
 
         if not changes:
@@ -606,6 +615,33 @@ def run_soft_tissue_stage(proj):
         request('faceoverlay', 'clearall')
         request('headscale', 'reset')
 
+    # Identity & proportion-guard auto-rollback check
+    old_rgb = image(proj.folder / f'{parent}.png')
+    new_rgb = image(proj.folder / f'{cid}.png')
+    t_vp_st = visual_audit.extract_visual_profile(target_rgb)
+    emb_t_st = identity.dual_embedding(target_rgb)
+    old_cmp_st = visual_audit.compare_visual_profiles(t_vp_st, visual_audit.extract_visual_profile(old_rgb))
+    new_cmp_st = visual_audit.compare_visual_profiles(t_vp_st, visual_audit.extract_visual_profile(new_rgb))
+    old_ens_st = float((identity.dual_similarity(identity.dual_embedding(old_rgb), emb_t_st) or {'ensemble': 0.0})['ensemble'])
+    new_ens_st = float((identity.dual_similarity(identity.dual_embedding(new_rgb), emb_t_st) or {'ensemble': 0.0})['ensemble'])
+    old_sc_st, new_sc_st = old_cmp_st['scores'], new_cmp_st['scores']
+    soft_gain = float(new_sc_st['soft_tissue_score']) - float(old_sc_st['soft_tissue_score'])
+    prom_gain = float(new_sc_st.get('feature_prominence_score', 0.0)) - float(old_sc_st.get('feature_prominence_score', 0.0))
+    ens_tol = 0.030 if (soft_gain >= 0.06 or (soft_gain + prom_gain) >= 0.10) else 0.018
+    has_s17 = any(str(ch).startswith('s17=') for ch in info.get('changes', []))
+    if (
+        new_ens_st < old_ens_st - ens_tol
+        or (old_cmp_st['proportion_guard_ok'] and not new_cmp_st['proportion_guard_ok'])
+        or (soft_gain <= 0.002 and prom_gain <= 0.002 and not has_s17)
+    ):
+        reason = (
+            f"ens:{old_ens_st:.4f}->{new_ens_st:.4f},"
+            f"guard:{old_cmp_st['proportion_guard_ok']}->{new_cmp_st['proportion_guard_ok']},"
+            f"soft:{old_sc_st['soft_tissue_score']:.4f}->{new_sc_st['soft_tissue_score']:.4f}"
+        )
+        record_checkpoint(proj, 'soft_tissue', parent, proj.data['cursor'], meta={'rolled_back': True, 'reason': reason, 'candidate_changes': info.get('changes', [])})
+        return parent, dict(rolled_back=True, reason=reason, candidate_changes=info.get('changes', []))
+
     _append_round(proj, parent, [cid], seed, '轮廓软组织', t0, peak)
     record_checkpoint(proj, 'soft_tissue', cid, proj.data['cursor'], meta={'changes': info.get('changes', [])})
     return cid, info
@@ -627,7 +663,7 @@ def run_auto_pipeline(proj, toggles=None, weights=None):
         proj.advance(explore=False, locks=(), abmx=False)
         if not proj.current.get('selected'):
             best_seed = max(
-                proj.current['ids'],
+                proj.current['ids'][:4],
                 key=lambda ci: (proj.item(ci).get('idSim') or 0.0) - 0.15 * (proj.item(ci).get('error') or 1.0),
             )
             proj.select([best_seed])
@@ -636,7 +672,7 @@ def run_auto_pipeline(proj, toggles=None, weights=None):
         record_checkpoint(proj, 'bones', proj.current['selected'][0], proj.data['cursor'])
     if proj.current and not proj.current.get('selected'):
         best_seed = max(
-            proj.current['ids'],
+            proj.current['ids'][:4],
             key=lambda ci: (proj.item(ci).get('idSim') or 0.0) - 0.15 * (proj.item(ci).get('error') or 1.0),
         )
         proj.select([best_seed])
@@ -647,10 +683,10 @@ def run_auto_pipeline(proj, toggles=None, weights=None):
         run_hair_stage(proj)
     if tg.get('brows', True) and 'brows' not in done_stages:
         run_brows_stage(proj)
-    if tg.get('soft_tissue', True) and 'soft_tissue' not in done_stages:
-        run_soft_tissue_stage(proj)
     if 'proportion_guard' not in done_stages:
         run_proportion_guard_fix(proj)
+    if tg.get('soft_tissue', True) and 'soft_tissue' not in done_stages:
+        run_soft_tissue_stage(proj)
     pure_cid = proj.current['selected'][0]
     ov_cid = pure_cid
     if tg.get('overlay', True) and 'overlay' not in done_stages:

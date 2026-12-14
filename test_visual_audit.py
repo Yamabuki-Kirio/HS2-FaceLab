@@ -172,6 +172,56 @@ def test_v36_skin_immunity_spider_strands_and_ear_vis():
         )
 
 
+def test_v37_bidirectional_jaw_cheek_metrics():
+    import cv2
+    rgb = _sample_portrait()
+    warped, pts_w, _ = hair_head.align_to_hs2_frame(rgb, size=512)
+    h, w = warped.shape[:2]
+    eye_y = 0.5 * (float(pts_w[468, 1]) + float(pts_w[473, 1]))
+    mid_x = 0.5 * (float(pts_w[468, 0]) + float(pts_w[473, 0]))
+    ipd = float(np.linalg.norm(pts_w[473] - pts_w[468]))
+    vp_base = visual_audit.extract_visual_profile(warped)
+
+    def _warp_lower_face_width(scale_x):
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        wt_y = np.clip((yy - (eye_y + 0.35 * ipd)) / (1.05 * ipd), 0.0, 1.0)
+        # Keep IPD and inner mouth fixed while expanding/slimming outer cheeks & jawline
+        dx = xx - mid_x
+        wt_x = np.clip((np.abs(dx) - 0.30 * ipd) / (0.18 * ipd), 0.0, 1.0)
+        src_x = np.clip(mid_x + dx / (1.0 + (scale_x - 1.0) * wt_y * wt_x), 0.0, w - 1.0)
+        return cv2.remap(warped, src_x.astype(np.float32), yy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+    wide_rgb = _warp_lower_face_width(1.18)
+    slim_rgb = _warp_lower_face_width(0.76)
+    vp_wide = visual_audit.extract_visual_profile(wide_rgb)
+    vp_slim = visual_audit.extract_visual_profile(slim_rgb)
+
+    for k in ('jaw_taper', 'mouth_w_over_jaw', 'mouth_h_over_face', 'eye_w_over_face', 'eye_h_over_face', 'head_area_ipd2', 'head_w_eye'):
+        assert np.isfinite(float(vp_base[k])), f'Invalid metric {k}: {vp_base[k]}'
+        assert np.isfinite(float(vp_wide[k])), f'Invalid metric {k} on wide: {vp_wide[k]}'
+        assert np.isfinite(float(vp_slim[k])), f'Invalid metric {k} on slim: {vp_slim[k]}'
+
+    assert vp_wide['jaw_width_ipd'] - vp_base['jaw_width_ipd'] > 0.04, (vp_wide['jaw_width_ipd'], vp_base['jaw_width_ipd'])
+    assert vp_wide['lower_jaw_w'] - vp_base['lower_jaw_w'] > 0.04, (vp_wide['lower_jaw_w'], vp_base['lower_jaw_w'])
+    assert vp_wide['jaw_taper'] - vp_base['jaw_taper'] > 0.02, (vp_wide['jaw_taper'], vp_base['jaw_taper'])
+    assert vp_wide['mouth_w_over_jaw'] - vp_base['mouth_w_over_jaw'] < -0.015 or (vp_wide['mouth_w_over_jaw'] < vp_base['mouth_w_over_jaw']), (
+        vp_wide['mouth_w_over_jaw'], vp_base['mouth_w_over_jaw']
+    )
+    assert vp_slim['jaw_width_ipd'] - vp_base['jaw_width_ipd'] < -0.04, (vp_slim['jaw_width_ipd'], vp_base['jaw_width_ipd'])
+    assert vp_slim['lower_jaw_w'] - vp_base['lower_jaw_w'] < -0.04, (vp_slim['lower_jaw_w'], vp_base['lower_jaw_w'])
+    assert vp_slim['jaw_taper'] - vp_base['jaw_taper'] < -0.02, (vp_slim['jaw_taper'], vp_base['jaw_taper'])
+
+    cmp_self = visual_audit.compare_visual_profiles(vp_base, vp_base)
+    cmp_wide = visual_audit.compare_visual_profiles(vp_base, vp_wide)
+    cmp_slim = visual_audit.compare_visual_profiles(vp_base, vp_slim)
+    assert cmp_self['scores']['soft_tissue_score'] == 1.0
+    assert cmp_self['scores']['feature_prominence_score'] == 1.0
+    assert cmp_wide['scores']['soft_tissue_score'] < 0.85, cmp_wide['scores']['soft_tissue_score']
+    assert cmp_slim['scores']['soft_tissue_score'] < 0.85, cmp_slim['scores']['soft_tissue_score']
+    assert cmp_wide['scores']['feature_prominence_score'] < 1.0
+    assert cmp_slim['scores']['feature_prominence_score'] < 1.0
+
+
 def main():
     test_self_and_anti_symmetry()
     print('  [PASS] test_self_and_anti_symmetry')
@@ -183,6 +233,8 @@ def main():
     print('  [PASS] test_bidirectional_center_occ_pen')
     test_v36_skin_immunity_spider_strands_and_ear_vis()
     print('  [PASS] test_v36_skin_immunity_spider_strands_and_ear_vis')
+    test_v37_bidirectional_jaw_cheek_metrics()
+    print('  [PASS] test_v37_bidirectional_jaw_cheek_metrics')
     print('VisualAudit offline unit suite: ALL PASSED')
 
 
