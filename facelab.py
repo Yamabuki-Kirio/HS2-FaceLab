@@ -451,6 +451,7 @@ class Window(QWidget):
         self.run(lambda:self.p.export(i))
     def toggle(self,k):
         r=self.p.current
+        if not r or k>=len(r['ids']):return
         ids=r['selected'].copy()
         i=r['ids'][k]
         if i in ids:ids.remove(i)
@@ -508,8 +509,9 @@ class Window(QWidget):
         t_pix=aligned_pixmap(self.photo,512,zoom_mode) if (self.photo and Path(self.photo).exists() and self.hoverSplit.isChecked()) else None
         angles_map=p.v3_state().get('angles',{}) if p else {}
         for k,t in enumerate(self.tiles):
-            t.setEnabled(bool(idle and r))
-            if not r:
+            has_slot=bool(r and k<len(r['ids']))
+            t.setEnabled(bool(idle and has_slot))
+            if not has_slot:
                 t.setIcon(QIcon())
                 t.setText('%02d'%(k+1))
                 t.setChecked(False)

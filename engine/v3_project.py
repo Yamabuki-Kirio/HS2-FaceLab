@@ -177,7 +177,7 @@ def _append_round(proj, parent, ids, seed, focus_name, t0, peak):
     proj.save()
 
 
-def run_eyes_stage(proj, freeze_bones=True):
+def run_eyes_stage(proj, freeze_bones=True, auto_single=False):
     from .project import digest, memory, uid
     t0 = time.monotonic()
     parent, x, z, ab30, ap, _, brow_u, hs, ov, h_ab = _active_seed(proj)
@@ -216,7 +216,8 @@ def run_eyes_stage(proj, freeze_bones=True):
         hair_keys = {'hairBackId', 'hairFrontId', 'hairSideId', 'hairColor', 'hairSmoothness', 'hairMetallic', 'hairSpecular',
                      'hairFrontPos', 'hairFrontRot', 'hairFrontSpread', 'hairSidePos', 'hairSideRot'}
         hair_part = {hk: ap_use[hk] for hk in hair_keys if hk in ap_use}
-        for k, ent in enumerate(grid[:9]):
+        entries = grid[:1] if auto_single else grid[:9]
+        for k, ent in enumerate(entries):
             proj.check()
             ap_item = {**ent['ap'], **hair_part}
             u_str = ent.get('u_png')
@@ -253,7 +254,7 @@ def run_eyes_stage(proj, freeze_bones=True):
     return ids[0], info
 
 
-def run_hair_stage(proj):
+def run_hair_stage(proj, auto_single=False):
     from .project import memory, uid
     if not HAIR_DB_PATH.exists():
         raise FileNotFoundError(f'请先构建本地发型库: {HAIR_DB_PATH}')
@@ -297,7 +298,8 @@ def run_hair_stage(proj):
                 continue
             cands.append(dict(tag=f"B{ent['hairBackId']} F{ent['hairFrontId']} S{ent['hairSideId']}", ap=ent['ap'], hs=ent.get('headscale', best_hs), hab={}))
 
-        for k, ent in enumerate(cands[:9]):
+        entries_h = cands[:1] if auto_single else cands[:9]
+        for k, ent in enumerate(entries_h):
             proj.check()
             cid = proj.capture(
                 best_s,
@@ -325,7 +327,7 @@ def run_hair_stage(proj):
     return ids[0], info
 
 
-def run_brows_stage(proj):
+def run_brows_stage(proj, auto_single=False):
     from .project import memory, uid
     t0 = time.monotonic()
     parent, x, z, ab30, ap, eye_u, _, hs, ov, h_ab = _active_seed(proj)
@@ -367,7 +369,8 @@ def run_brows_stage(proj):
             ('原生眉加深', dict(ap_use, eyebrowColor=[round(float(np.clip(c * 0.78, 0.04, 0.65)), 3) for c in bcol] + [1.0]), best_z, None),
         ]
         ids, peak = [], []
-        for lbl, ap_v, z_v, bu_v in variants:
+        entries_b = variants[:1] if auto_single else variants
+        for lbl, ap_v, z_v, bu_v in entries_b:
             proj.check()
             cid = proj.capture(x, [parent], seed, lbl, z_v, abmx30=ab_use, appear=ap_v, overlay=ov, eye_under=eu_rec, eye_over=eo_rec, brow_under=bu_v, headscale=hs, hair_abmx=h_ab if h_ab else None)
             ids.append(cid)
@@ -492,7 +495,7 @@ def run_proportion_guard_fix(proj):
     return cid, dict(changes=changes, guard_ok=best_cmp['proportion_guard_ok'])
 
 
-def run_overlay_stage(proj, weights=None):
+def run_overlay_stage(proj, weights=None, auto_mode=False):
     from .project import digest, memory, uid
     t0 = time.monotonic()
     st = load_v3_state(proj.folder)
@@ -510,16 +513,23 @@ def run_overlay_stage(proj, weights=None):
 
     sk, ey, lp, sh = float(w['skin']), float(w['eye']), float(w['lip']), float(w['shadow_lift'])
     br = float(w.get('brow', 0.75))
-    presets = [
-        ('当前配置', sk, ey, lp, sh, br),
-        ('轻透自然', max(0.45, sk - 0.14), max(0.72, ey - 0.08), max(0.54, lp - 0.10), min(0.65, sh + 0.08), br),
-        ('高保真平衡', min(0.84, sk + 0.06), min(0.92, ey + 0.04), min(0.82, lp + 0.04), sh, min(0.85, br + 0.05)),
-        ('柔光清透', max(0.58, sk - 0.08), ey, lp, min(0.62, max(sh + 0.25, 0.48)), br),
-        ('眼唇强化', max(0.55, sk - 0.06), min(0.94, ey + 0.06), min(0.85, lp + 0.08), sh, br),
-        ('浅阴影减龄', sk, ey, lp, min(0.75, sh + 0.22), br),
-        ('纯粹眉眼解耦', sk, ey, lp, sh, 0.0),
-        ('全脸高融合', min(0.86, sk + 0.10), min(0.94, ey + 0.05), min(0.84, lp + 0.06), max(0.28, sh - 0.08), 0.82),
-    ]
+    if auto_mode:
+        presets = [
+            ('当前配置', sk, ey, lp, sh, br),
+            ('柔光清透', max(0.58, sk - 0.08), ey, lp, min(0.62, max(sh + 0.25, 0.48)), br),
+            ('纯粹眉眼解耦', sk, ey, lp, sh, 0.0),
+        ]
+    else:
+        presets = [
+            ('当前配置', sk, ey, lp, sh, br),
+            ('轻透自然', max(0.45, sk - 0.14), max(0.72, ey - 0.08), max(0.54, lp - 0.10), min(0.65, sh + 0.08), br),
+            ('高保真平衡', min(0.84, sk + 0.06), min(0.92, ey + 0.04), min(0.82, lp + 0.04), sh, min(0.85, br + 0.05)),
+            ('柔光清透', max(0.58, sk - 0.08), ey, lp, min(0.62, max(sh + 0.25, 0.48)), br),
+            ('眼唇强化', max(0.55, sk - 0.06), min(0.94, ey + 0.06), min(0.85, lp + 0.08), sh, br),
+            ('浅阴影减龄', sk, ey, lp, min(0.75, sh + 0.22), br),
+            ('纯粹眉眼解耦', sk, ey, lp, sh, 0.0),
+            ('全脸高融合', min(0.86, sk + 0.10), min(0.94, ey + 0.05), min(0.84, lp + 0.06), max(0.28, sh - 0.08), 0.82),
+        ]
 
     with maker.session(proj.iris_template(proj.iris(parent))):
         ab_use = _ensure_abmx_init(ab30)
@@ -584,7 +594,7 @@ def run_overlay_stage(proj, weights=None):
                 bc = list(ap_ov['eyebrowColor'])
                 bc[3] = 0.08
                 ap_ov['eyebrowColor'] = bc
-            cid = proj.capture(x, [parent], seed, lbl, z, abmx30=ab_use, appear=ap_ov, overlay=ov_rec, eye_under=eu_rec, eye_over=eo_rec, brow_under=bu_rec, headscale=hs, hair_abmx=h_ab if h_ab else None)
+            cid = proj.capture(x, [parent], seed, lbl, z, abmx30=ab_use, appear=ap_ov, overlay=ov_rec, eye_under=eu_rec, eye_over=eo_rec, brow_under=bu_rec, headscale=hs, hair_abmx=h_ab if h_ab else None, render_delay=0.20)
             sc = v3_scoring.decomposed_scores(target_rgb, image(proj.folder / f'{cid}.png'), hair_prof)
             ok, why = v3_scoring.guardrail_accept(sc0, sc, freeze_bones=True)
             proj.item(cid)['v3Scores'] = sc
@@ -701,39 +711,44 @@ def run_auto_pipeline(proj, toggles=None, weights=None):
     save_v3_state(proj.folder, st)
 
     done_stages = {c['stage'] for c in st.get('checkpoints', [])}
-    if not proj.current:
-        proj.report('V3 自动流程 · 第 1 步 骨相与基础妆容')
-        proj.advance(explore=False, locks=(), abmx=False)
-        if not proj.current.get('selected'):
+    active_cid = (
+        proj.current['selected'][0] if (proj.current and proj.current.get('selected'))
+        else (proj.current['ids'][0] if proj.current else None)
+    )
+    with maker.session(proj.iris_template(proj.iris(active_cid))):
+        if not proj.current:
+            proj.report('V3 自动流程 · 第 1 步 骨相与基础妆容')
+            proj.advance(explore=False, locks=(), abmx=False, auto_single=True)
+            if not proj.current.get('selected'):
+                best_seed = max(
+                    proj.current['ids'][:4],
+                    key=lambda ci: (proj.item(ci).get('idSim') or 0.0) - 0.15 * (proj.item(ci).get('error') or 1.0),
+                )
+                proj.select([best_seed])
+            if proj.data.get('head_id') in (1, 2):
+                proj.advance_deep_refine(auto_single=True)
+            record_checkpoint(proj, 'bones', proj.current['selected'][0], proj.data['cursor'])
+        if proj.current and not proj.current.get('selected'):
             best_seed = max(
                 proj.current['ids'][:4],
                 key=lambda ci: (proj.item(ci).get('idSim') or 0.0) - 0.15 * (proj.item(ci).get('error') or 1.0),
             )
             proj.select([best_seed])
-        if proj.data.get('head_id') in (1, 2):
-            proj.advance_deep_refine()
-        record_checkpoint(proj, 'bones', proj.current['selected'][0], proj.data['cursor'])
-    if proj.current and not proj.current.get('selected'):
-        best_seed = max(
-            proj.current['ids'][:4],
-            key=lambda ci: (proj.item(ci).get('idSim') or 0.0) - 0.15 * (proj.item(ci).get('error') or 1.0),
-        )
-        proj.select([best_seed])
 
-    if tg.get('eyes', True) and 'eyes' not in done_stages:
-        run_eyes_stage(proj, freeze_bones=bool(tg.get('bones_locked', True)))
-    if tg.get('hair', True) and 'hair' not in done_stages:
-        run_hair_stage(proj)
-    if tg.get('brows', True) and 'brows' not in done_stages:
-        run_brows_stage(proj)
-    if 'proportion_guard' not in done_stages:
-        run_proportion_guard_fix(proj)
-    if tg.get('soft_tissue', True) and 'soft_tissue' not in done_stages:
-        run_soft_tissue_stage(proj)
-    pure_cid = proj.current['selected'][0]
-    ov_cid = pure_cid
-    if tg.get('overlay', True) and 'overlay' not in done_stages:
-        ov_cid, pure_cid = run_overlay_stage(proj, weights=st['weights'])
+        if tg.get('eyes', True) and 'eyes' not in done_stages:
+            run_eyes_stage(proj, freeze_bones=bool(tg.get('bones_locked', True)), auto_single=True)
+        if tg.get('hair', True) and 'hair' not in done_stages:
+            run_hair_stage(proj, auto_single=True)
+        if tg.get('brows', True) and 'brows' not in done_stages:
+            run_brows_stage(proj, auto_single=True)
+        if 'proportion_guard' not in done_stages:
+            run_proportion_guard_fix(proj)
+        if tg.get('soft_tissue', True) and 'soft_tissue' not in done_stages:
+            run_soft_tissue_stage(proj)
+        pure_cid = proj.current['selected'][0]
+        ov_cid = pure_cid
+        if tg.get('overlay', True) and 'overlay' not in done_stages:
+            ov_cid, pure_cid = run_overlay_stage(proj, weights=st['weights'], auto_mode=True)
     return pure_cid, ov_cid
 
 

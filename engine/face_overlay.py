@@ -544,7 +544,7 @@ def bake_face_overlay_closed_loop(
     for _ in range(max(1, int(iters))):
         src_u8 = cv2.cvtColor(np.round(np.clip(src_lab, 0.0, 255.0)).astype(np.uint8), cv2.COLOR_LAB2RGB)
         rgba_uv = rasterize_with_lut(src_u8, eff_alpha, lut)
-        Image.fromarray(rgba_uv, 'RGBA').save(out_png)
+        Image.fromarray(rgba_uv, 'RGBA').save(out_png, compress_level=1)
         r_path = render_with_overlay_fn(out_png, mode)
         R_k = cv2.cvtColor(cv2.imread(str(r_path)), cv2.COLOR_BGR2RGB).astype(np.float32)
         rmse = float(np.sqrt(np.mean((goal_512 - R_k)[roi_eval] ** 2)))
@@ -887,11 +887,12 @@ def build_regional_face_overlay(
     rmse_hist = []
     best_rmse = float('inf')
     best_rgba = None
+    prev_rmse = None
 
-    for _ in range(max(1, int(iters))):
+    for iter_idx in range(max(1, int(iters))):
         src_u8 = cv2.cvtColor(np.round(np.clip(src_lab, 0.0, 255.0)).astype(np.uint8), cv2.COLOR_LAB2RGB)
         rgba_uv = rasterize_with_lut(src_u8, eff_alpha, lut)
-        Image.fromarray(rgba_uv, 'RGBA').save(out_png)
+        Image.fromarray(rgba_uv, 'RGBA').save(out_png, compress_level=1)
         r_path = render_with_overlay_fn(out_png, 'over')
         R_raw = cv2.cvtColor(cv2.imread(str(r_path)), cv2.COLOR_BGR2RGB)
         R_k = (R_raw if R_raw.shape[:2] == (h, w) else cv2.resize(R_raw, (w, h), interpolation=cv2.INTER_LANCZOS4)).astype(np.float32)
@@ -900,8 +901,9 @@ def build_regional_face_overlay(
         if rmse < best_rmse:
             best_rmse = rmse
             best_rgba = rgba_uv
-        if rmse < 4.0:
+        if rmse < 4.0 or (iter_idx >= 2 and prev_rmse is not None and (prev_rmse - rmse) < 0.25):
             break
+        prev_rmse = rmse
 
         R_lab = cv2.cvtColor(np.round(R_k).astype(np.uint8), cv2.COLOR_RGB2LAB).astype(np.float32)
         err_lab = goal_lab_work - R_lab
@@ -949,14 +951,14 @@ def build_regional_face_overlay(
     else:
         src_u8 = cv2.cvtColor(np.round(np.clip(src_lab, 0.0, 255.0)).astype(np.uint8), cv2.COLOR_LAB2RGB)
         rgba_final = rasterize_with_lut(src_u8, eff_alpha, lut)
-        Image.fromarray(rgba_final, 'RGBA').save(out_png)
+        Image.fromarray(rgba_final, 'RGBA').save(out_png, compress_level=1)
         r_final = render_with_overlay_fn(out_png, 'over')
         Rf_raw = cv2.cvtColor(cv2.imread(str(r_final)), cv2.COLOR_BGR2RGB)
         R_f = (Rf_raw if Rf_raw.shape[:2] == (h, w) else cv2.resize(Rf_raw, (w, h), interpolation=cv2.INTER_LANCZOS4)).astype(np.float32)
         rmse_f = float(np.sqrt(np.mean((goal_work - R_f)[roi_eval] ** 2)))
         rmse_hist.append(round(rmse_f, 3))
         if best_rgba is not None and best_rmse < rmse_f:
-            Image.fromarray(best_rgba, 'RGBA').save(out_png)
+            Image.fromarray(best_rgba, 'RGBA').save(out_png, compress_level=1)
 
     return out_png, dict(rmse_hist=rmse_hist, sr_used=sr_used, sr_arc=round(sr_arc, 4), tex_size=int(tex_size), work_size=int(w))
 

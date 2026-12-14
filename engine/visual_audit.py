@@ -1,8 +1,12 @@
 """Generalized IPD-Normalized Visual Audit & Bidirectional Curvature Refinement."""
+from collections import OrderedDict
+import copy
 import cv2
 import numpy as np
 from . import hair_head, identity
 from .vision import detectors
+
+_VP_CACHE = OrderedDict()
 
 _LEFT_OVAL = [234, 93, 132, 58, 172, 136, 150, 149, 176, 148, 152]
 _RIGHT_OVAL = [454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152]
@@ -128,6 +132,11 @@ def _forehead_widths_and_hairline(lab, hair_mask, valid_mask, oval_mask, skin_la
 
 def extract_visual_profile(rgb, align_cache=None):
     """Extract universal IPD-normalized facial geometry, hairline, shading & eye-detail profile."""
+    vp_key = identity.image_key(rgb) if align_cache is None else None
+    if vp_key is not None:
+        hit, val = identity.cache_get(_VP_CACHE, vp_key)
+        if hit:
+            return copy.deepcopy(val)
     if align_cache is None:
         warped, pts_w, valid_mask = hair_head.align_to_hs2_frame(rgb, size=512)
         lab = cv2.cvtColor(warped, cv2.COLOR_RGB2LAB).astype(np.float32)
@@ -338,7 +347,7 @@ def extract_visual_profile(rgb, align_cache=None):
             lash_drop = max(0.0, cheek_L_med - float(np.percentile(L_cie[lm > 0], 25))) / max(cheek_L_med, 20.0)
             lash_strs.append(lash_drop)
 
-    return dict(
+    res_out = dict(
         ipd=round(ipd, 2),
         crown_cropped=crown_cropped,
         crown_top_y=int(crown_top_y),
@@ -389,6 +398,9 @@ def extract_visual_profile(rgb, align_cache=None):
         dark_iris_area=round(float(np.mean(dark_irises)) if dark_irises else 0.030, 4),
         cheek_hair_occ=round(float(cheek_hair_occ), 4),
     )
+    if vp_key is not None:
+        identity.cache_put(_VP_CACHE, vp_key, copy.deepcopy(res_out))
+    return res_out
 
 
 def compare_visual_profiles(target_prof, cand_prof):

@@ -34,17 +34,22 @@ public sealed partial class FaceLab : BaseUnityPlugin {
         return string.Join(",",values);
     }
     void Update() {
-        if(Time.realtimeSinceStartup<next)return;
-        next=Time.realtimeSinceStartup+.10f;
+        float now=Time.realtimeSinceStartup;
+        bool hasReq=!string.IsNullOrEmpty(root) && File.Exists(P("request.txt"));
+        if(!hasReq && now<next)return;
         try {
-            if(Time.realtimeSinceStartup>=beat){Write("heartbeat.txt","0.6.0");beat=Time.realtimeSinceStartup+1;}
+            if(now>=beat){Write("heartbeat.txt","0.6.0");beat=now+1;}
             var c=MakerAPI.InsideAndLoaded?MakerAPI.GetCharacterControl():null;
             var t=c==null?FindObjectOfType<HS2.TitleScene>():null;
-            string state=UnityEngine.SceneManagement.SceneManager.GetActiveScene().name+"\n";
-            state+=c!=null?"Maker ready "+c.fileFace.shapeValueFace.Length+"\n"+Values(c):
-                (t!=null && t.enabled?"title ready":"waiting for Maker");
-            if(previous!=state){Write("probe.txt",state);previous=state;}
-            if(!File.Exists(P("request.txt")))return;
+            string state=previous ?? "waiting for Maker";
+            if(now>=next){
+                next=now+.10f;
+                state=UnityEngine.SceneManagement.SceneManager.GetActiveScene().name+"\n";
+                state+=c!=null?"Maker ready "+c.fileFace.shapeValueFace.Length+"\n"+Values(c):
+                    (t!=null && t.enabled?"title ready":"waiting for Maker");
+                if(previous!=state){Write("probe.txt",state);previous=state;}
+            }
+            if(!hasReq)return;
             if((DateTime.UtcNow-File.GetLastWriteTimeUtc(P("request.txt"))).TotalSeconds>15){File.Delete(P("request.txt"));return;}
             string[] args=File.ReadAllText(P("request.txt")).Trim().Split(' ');
             File.Delete(P("request.txt"));
@@ -57,7 +62,7 @@ public sealed partial class FaceLab : BaseUnityPlugin {
                 else throw new InvalidOperationException(state);
                 Write("reply.txt","ok "+result);
             }catch(Exception e){Write("reply.txt","error "+e);Logger.LogError(e);}
-        }catch(Exception e){Logger.LogError(e);next+=5;}
+        }catch(Exception e){Logger.LogError(e);next=Time.realtimeSinceStartup+5;}
     }
     Action restore;
     bool customEyesState = false;

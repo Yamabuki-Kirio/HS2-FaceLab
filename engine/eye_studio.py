@@ -1,10 +1,13 @@
 """V3 Stage A: Photo-Driven Photorealistic Iris, Catchlight, & Ocular Geometry Studio."""
+from collections import OrderedDict
 from pathlib import Path
 import cv2
 import numpy as np
 from PIL import Image
 from . import identity, appearance, face_v2, face_overlay
 from .vision import detectors, image
+
+_AEG_CACHE = OrderedDict()
 
 # Standard MediaPipe 468 periocular contour indices
 _LEFT_EYE = [33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7]
@@ -163,12 +166,18 @@ def extract_eye_profile(target_rgb):
 
 def extract_aegyosal_profile(rgb):
     """Measure under-eye aegyo-sal (卧蚕) vertical cushion relief & lower crease depth in 512x512 IPD frame."""
+    key = identity.image_key(rgb)
+    hit, cached = identity.cache_get(_AEG_CACHE, key)
+    if hit:
+        return dict(cached)
     fallback = dict(fold_depth=6.0, roll_relief=2.0, peak_dy=4, trough_dy=10, strength=0.0)
     aligned = identity._align_512(rgb)
     if aligned is None:
+        identity.cache_put(_AEG_CACHE, key, dict(fallback))
         return fallback
     res = detectors()[1].process(aligned).multi_face_landmarks or []
     if not res:
+        identity.cache_put(_AEG_CACHE, key, dict(fallback))
         return fallback
     pts = np.array([(lm.x * 512.0, lm.y * 512.0) for lm in res[0].landmark], dtype=np.float32)
     lab_l = cv2.cvtColor(aligned, cv2.COLOR_RGB2LAB)[..., 0].astype(np.float32)
@@ -194,13 +203,15 @@ def extract_aegyosal_profile(rgb):
     fold_depth = max(0.0, cheek_l - trough_l)
     roll_relief = max(0.0, crest_l - trough_l)
     strength = float(np.clip((fold_depth - 6.0) / 22.0, 0.0, 1.0))
-    return dict(
+    out_aeg = dict(
         fold_depth=round(fold_depth, 2),
         roll_relief=round(roll_relief, 2),
         peak_dy=int(peak_dy),
         trough_dy=int(trough_dy),
         strength=round(strength, 3),
     )
+    identity.cache_put(_AEG_CACHE, key, dict(out_aeg))
+    return out_aeg
 
 
 def _calibrate_uv_circle(tpl_eye_path=None, size=512):

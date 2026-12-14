@@ -1,9 +1,43 @@
 """Dual-model CPU Face Identity Engine (SFace + InsightFace ArcFace ResNet50) & Regional Structure Similarity."""
+from collections import OrderedDict
 import functools
+import hashlib
 import cv2
 import numpy as np
 from tools.client import ROOT
 from .vision import detectors
+
+_CACHE_MAX = 24
+_ALIGN112_CACHE = OrderedDict()
+_EMB_CACHE = OrderedDict()
+_ALIGN512_CACHE = OrderedDict()
+_REG_CACHE = OrderedDict()
+
+
+def image_key(rgb):
+    """Fast lossless content key for bounding/caching image-derived features."""
+    if rgb is None:
+        return None
+    arr = np.ascontiguousarray(rgb)
+    h = hashlib.blake2b(arr.view(np.uint8), digest_size=12).digest()
+    return (h, arr.shape, str(arr.dtype))
+
+
+def cache_get(cache, key):
+    if key is None or key not in cache:
+        return False, None
+    cache.move_to_end(key)
+    return True, cache[key]
+
+
+def cache_put(cache, key, val, limit=_CACHE_MAX):
+    if key is None:
+        return val
+    cache[key] = val
+    cache.move_to_end(key)
+    while len(cache) > limit:
+        cache.popitem(last=False)
+    return val
 
 SFACE_PATH = ROOT / 'models' / 'face_recognition_sface_2021dec.onnx'
 ARCFACE_PATHS = [
@@ -58,16 +92,24 @@ def available():
 
 
 def align_112(rgb):
+    key = image_key(rgb)
+    hit, val = cache_get(_ALIGN112_CACHE, key)
+    if hit:
+        return None if val is None else val.copy()
     res = detectors()[1].process(rgb).multi_face_landmarks or []
     if len(res) != 1:
+        cache_put(_ALIGN112_CACHE, key, None)
         return None
     lm = res[0].landmark
     src = np.array([(lm[i].x * rgb.shape[1], lm[i].y * rgb.shape[0]) for i in (468, 473, 1, 61, 291)], dtype=np.float32)
     M, _ = cv2.estimateAffinePartial2D(src, _REF_5)
     if M is None:
+        cache_put(_ALIGN112_CACHE, key, None)
         return None
     aligned_rgb = cv2.warpAffine(rgb, M, (112, 112), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
-    return cv2.cvtColor(aligned_rgb, cv2.COLOR_RGB2BGR)
+    out = cv2.cvtColor(aligned_rgb, cv2.COLOR_RGB2BGR)
+    cache_put(_ALIGN112_CACHE, key, out.copy())
+    return out
 
 
 def sface_embedding(rgb):
@@ -100,8 +142,13 @@ def arcface_embedding(rgb):
 def dual_embedding(rgb):
     if rgb is None:
         return None
+    key = image_key(rgb)
+    hit, val = cache_get(_EMB_CACHE, key)
+    if hit:
+        return None if val is None else {k: v.copy() for k, v in val.items()}
     face_bgr = align_112(rgb)
     if face_bgr is None:
+        cache_put(_EMB_CACHE, key, None)
         return None
     out = {}
     sf = _sface_model()
@@ -116,7 +163,9 @@ def dual_embedding(rgb):
         nrm = float(np.linalg.norm(vec))
         if nrm >= 1e-6 and np.isfinite(vec).all():
             out['arcface'] = vec / nrm
-    return out if out else None
+    res = out if out else None
+    cache_put(_EMB_CACHE, key, None if res is None else {k: v.copy() for k, v in res.items()})
+    return res
 
 
 def dual_similarity(emb_a, emb_b):
@@ -170,8 +219,13 @@ def detailed_similarity(rgb_a, rgb_b):
 
 
 def _align_512(rgb):
+    key = image_key(rgb)
+    hit, val = cache_get(_ALIGN512_CACHE, key)
+    if hit:
+        return None if val is None else val.copy()
     res = detectors()[1].process(rgb).multi_face_landmarks or []
     if len(res) != 1:
+        cache_put(_ALIGN512_CACHE, key, None)
         return None
     lm = res[0].landmark
     src = np.array([
@@ -181,32 +235,47 @@ def _align_512(rgb):
     dst = np.array([[196.0, 230.0], [316.0, 230.0]], dtype=np.float32)
     M, _ = cv2.estimateAffinePartial2D(src, dst)
     if M is None:
+        cache_put(_ALIGN512_CACHE, key, None)
         return None
-    return cv2.warpAffine(rgb, M, (512, 512), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+    out = cv2.warpAffine(rgb, M, (512, 512), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+    cache_put(_ALIGN512_CACHE, key, out.copy())
+    return out
 
 
-def _grad_cosine(gray_a, gray_b):
-    ga_x = cv2.Sobel(gray_a, cv2.CV_32F, 1, 0, ksize=3)
-    ga_y = cv2.Sobel(gray_a, cv2.CV_32F, 0, 1, ksize=3)
-    gb_x = cv2.Sobel(gray_b, cv2.CV_32F, 1, 0, ksize=3)
-    gb_y = cv2.Sobel(gray_b, cv2.CV_32F, 0, 1, ksize=3)
-    va = np.concatenate([ga_x.reshape(-1), ga_y.reshape(-1)])
-    vb = np.concatenate([gb_x.reshape(-1), gb_y.reshape(-1)])
-    na, nb = float(np.linalg.norm(va)), float(np.linalg.norm(vb))
-    if na < 1e-6 or nb < 1e-6:
-        return 0.0
-    return float(np.dot(va, vb) / (na * nb))
+def _unit_grad_vec(patch):
+    gx = cv2.Sobel(patch, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(patch, cv2.CV_32F, 0, 1, ksize=3)
+    v = np.concatenate([gx.reshape(-1), gy.reshape(-1)])
+    n = float(np.linalg.norm(v))
+    return (v / n) if n >= 1e-6 else None
+
+
+def _regional_grad_vecs(rgb):
+    key = image_key(rgb)
+    hit, val = cache_get(_REG_CACHE, key)
+    if hit:
+        return val
+    al = _align_512(rgb)
+    if al is None:
+        cache_put(_REG_CACHE, key, None)
+        return None
+    g = cv2.cvtColor(al, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    vecs = (
+        _unit_grad_vec(g[185:265, 145:367]),
+        _unit_grad_vec(g[230:335, 210:302]),
+        _unit_grad_vec(g[330:450, 185:327]),
+    )
+    cache_put(_REG_CACHE, key, vecs)
+    return vecs
 
 
 def regional_scores(target_rgb, cand_rgb):
-    ta = _align_512(target_rgb)
-    ca = _align_512(cand_rgb)
-    if ta is None or ca is None:
+    tv = _regional_grad_vecs(target_rgb)
+    cv = _regional_grad_vecs(cand_rgb)
+    if tv is None or cv is None:
         return None
-    tg = cv2.cvtColor(ta, cv2.COLOR_RGB2GRAY).astype(np.float32)
-    cg = cv2.cvtColor(ca, cv2.COLOR_RGB2GRAY).astype(np.float32)
     return dict(
-        eyes=_grad_cosine(tg[185:265, 145:367], cg[185:265, 145:367]),
-        nose=_grad_cosine(tg[230:335, 210:302], cg[230:335, 210:302]),
-        mouth=_grad_cosine(tg[330:450, 185:327], cg[330:450, 185:327]),
+        eyes=float(np.dot(tv[0], cv[0])) if (tv[0] is not None and cv[0] is not None) else 0.0,
+        nose=float(np.dot(tv[1], cv[1])) if (tv[1] is not None and cv[1] is not None) else 0.0,
+        mouth=float(np.dot(tv[2], cv[2])) if (tv[2] is not None and cv[2] is not None) else 0.0,
     )

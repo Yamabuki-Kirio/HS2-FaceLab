@@ -1,4 +1,6 @@
 """V3 Stage B2: Head Proportion (headscale), Hair Segmentation, Local DB Ranking & Live Hair Framing."""
+from collections import OrderedDict
+import copy
 import json
 import re
 import time
@@ -10,6 +12,8 @@ from PIL import Image
 from tools.client import WORK, request
 from . import identity, appearance, face_overlay
 from .vision import detectors, image
+
+_HP_CACHE = OrderedDict()
 
 # HS2 512x512 camera iris coordinates calibrated directly from live Maker captures
 HS2_EYE_L = (206.5, 240.4)
@@ -232,9 +236,26 @@ def _brow_visibility_and_density(warped_rgb, lab, pts_w, valid_mask, skin_lab, o
     return fh_density, brow_vis
 
 
+def _copy_hair_prof(hp):
+    out = {}
+    for k, v in hp.items():
+        if isinstance(v, np.ndarray):
+            out[k] = v.copy()
+        elif isinstance(v, (list, dict)):
+            out[k] = copy.deepcopy(v)
+        else:
+            out[k] = v
+    return out
+
+
 def extract_head_hair_profile(target_rgb):
     """Extract target hair contour, cranium ratio, true hairline, 3-band forehead widths, color & gloss."""
     from . import visual_audit
+
+    hp_key = identity.image_key(target_rgb)
+    hit, cached = identity.cache_get(_HP_CACHE, hp_key)
+    if hit:
+        return _copy_hair_prof(cached)
 
     warped, pts_w, valid_mask = align_to_hs2_frame(target_rgb, size=512)
     lab = cv2.cvtColor(warped, cv2.COLOR_RGB2LAB).astype(np.float32)
@@ -309,7 +330,7 @@ def extract_head_hair_profile(target_rgb):
     ey0 = max(0, int(eye_y - 24))
     ey1 = min(512, int(eye_y + 12))
     eye_occ = round(float(hair_mask[ey0:ey1, ex0:ex1].mean()), 4)
-    return dict(
+    hp_out = dict(
         warped_rgb=warped,
         hair_mask=hair_mask,
         silhouette_32=sil32,
@@ -339,6 +360,8 @@ def extract_head_hair_profile(target_rgb):
         cheek_hair_occ=float(vp.get('cheek_hair_occ', 0.0)),
         visual_profile=vp,
     )
+    identity.cache_put(_HP_CACHE, hp_key, _copy_hair_prof(hp_out))
+    return hp_out
 
 
 def _db_len_norm(ent):

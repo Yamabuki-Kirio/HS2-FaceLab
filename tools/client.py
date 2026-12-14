@@ -13,7 +13,7 @@ def ready():
 def request(*args,timeout=35):
     for _ in range(60):
         if ready():break
-        time.sleep(.15)
+        time.sleep(.05)
     else:raise RuntimeError('未连接 HS2，请启动游戏并等到标题画面。')
     req=WORK/'request.txt'
     reply=WORK/'reply.txt'
@@ -30,7 +30,7 @@ def request(*args,timeout=35):
             result=reply.read_text(encoding='utf-8-sig')
             if not result.startswith('ok '):raise RuntimeError(result)
             return result[3:]
-        time.sleep(.075)
+        time.sleep(.008)
     req.unlink(missing_ok=True)
     raise TimeoutError('HS2 操作超时 '+str(args[0]))
 if __name__=='__main__':print(request(*sys.argv[1:]))

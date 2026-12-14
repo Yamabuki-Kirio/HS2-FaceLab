@@ -78,7 +78,7 @@ class Project:
         if not dst.exists():shutil.copyfile(p,dst)
         if digest(dst)!=self.data['template']:raise ValueError('工作副本已变化')
         return name
-    def capture(self,x,parents,seed,label,z,abmx30=None,appear=None,overlay=None,eye_under=None,brow_under=None,headscale=None,hair_abmx=None,eye_over=None):
+    def capture(self,x,parents,seed,label,z,abmx30=None,appear=None,overlay=None,eye_under=None,brow_under=None,headscale=None,hair_abmx=None,eye_over=None,render_delay=None):
         self.check()
         i=uid()
         z_arr=np.asarray(z,dtype=np.float32)
@@ -118,7 +118,7 @@ class Project:
                 set_overlay(self.folder/brow_under['file'],mode='eyebrow')
             if overlay is not None:
                 set_overlay(self.folder/overlay['file'],mode=overlay['mode'])
-        path=maker.render(i,x,.55)
+        path=maker.render(i,x,.55 if render_delay is None else float(render_delay))
         dest=self.folder/path.name
         path.rename(dest)
         score=None
@@ -160,7 +160,7 @@ class Project:
         self.data['candidates'][i]=rec
         if parents and 'iris' in self.item(parents[0]):self.item(i)['iris']=self.item(parents[0])['iris']
         return i
-    def advance(self,explore=False,locks=(),abmx=False):
+    def advance(self,explore=False,locks=(),abmx=False,auto_single=False):
         if self.data.get('renderer') not in ('0.4.0','0.5.0','0.6.0'):raise ValueError('此测试项目来自旧渲染版本，请以同一照片重新生成')
         t=time.monotonic()
         prev=self.current
@@ -270,9 +270,10 @@ class Project:
                 if not quality['reliable']:raise ValueError('无法可靠核验锁定区域')
             ids=[]
             peak=[]
-            for k in range(9):
+            n_cand=4 if (auto_single and not prev and not self.data['manual']) else 9
+            for k in range(n_cand):
                 self.check()
-                self.report('第 %d 轮 · 正在渲染 %d / 9'%(depth,k+1))
+                self.report('第 %d 轮 · 正在渲染 %d / %d'%(depth,k+1,n_cand))
                 if k==0 and leader:
                     self.preview(leader)
                     ids.append(leader)
@@ -674,7 +675,7 @@ class Project:
             abmx=False,focus='妆容优选',seconds=round(time.monotonic()-t0,2),peakMiB=max(peak or [0]),explore=False))
         self.data['cursor']=len(self.data['rounds'])-1
         self.save()
-    def advance_deep_refine(self):
+    def advance_deep_refine(self,auto_single=False):
         """Deep 42-slider + 8-ABMX + 5-brow + verified vanilla asset optimization for maximum 3D likeness."""
         from . import appearance,face_v2,face_overlay
         if self.data.get('renderer') not in ('0.4.0','0.5.0','0.6.0'):raise ValueError('请先以当前版本重新生成')
@@ -722,9 +723,10 @@ class Project:
             ap_final=appearance.set_appear({**ap_opt,**orig_hair})
             time.sleep(.55)
             face_v2.apply_face_abmx(best_ab)
-            for k in range(1,9):
+            n_keep=2 if auto_single else 9
+            for k in range(1,n_keep):
                 self.check()
-                self.report('深度精修 · 正在渲染候选 %d / 8'%k)
+                self.report('深度精修 · 正在渲染候选 %d / %d'%(k,n_keep-1))
                 if k==1:
                     sx,sz,sab,lbl=best_s,best_z,best_ab,'深度精修最优'
                 else:

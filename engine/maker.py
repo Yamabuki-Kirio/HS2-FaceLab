@@ -65,16 +65,34 @@ def load(name):
     time.sleep(.8)
     return parse(request('read'))
 
+_SESSION={'depth':0,'template':None}
+
 @contextlib.contextmanager
 def session(template):
+    if _SESSION['depth']>0:
+        _SESSION['depth']+=1
+        try:
+            if _SESSION['template']!=template:
+                cur=load(template)
+                _SESSION['template']=template
+            else:
+                cur=parse(request('read'))
+            yield cur
+        finally:
+            _SESSION['depth']-=1
+        return
     token='backup_'+uuid.uuid4().hex[:12]
     old=parse(request('read'))
     oldextra=extras()
     capture(token+'_preview')
     request('save',token,token+'_preview')
+    _SESSION['depth']=1
+    _SESSION['template']=template
     try:
         yield load(template)
     finally:
+        _SESSION['depth']=0
+        _SESSION['template']=None
         request('pose','release')
         request('load',token)
         time.sleep(1.5)
