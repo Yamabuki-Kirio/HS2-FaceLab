@@ -289,8 +289,8 @@ def calibrate_skin_exposure(target_rgb, cur_ap, render_fn, target_max_luma=194.0
     base_skin_upd = {
         'skinGloss': min(float(out_ap.get('skinGloss', 0.16)), 0.16),
         'skinMetallic': 0.0,
-        'detailId': 0,
-        'detailPower': 0.0,
+        'detailId': int(out_ap.get('detailId', 0)),
+        'detailPower': float(out_ap.get('detailPower', 0.0)),
     }
     out_ap.update(base_skin_upd)
     set_appear(base_skin_upd)

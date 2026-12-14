@@ -46,9 +46,11 @@ def _save_and_verify_eyes(name, tpl_name, sliders, z_arr, abmx, ap_dict, eye_u, 
 
     # Full clean reload from template -> saved card
     request('faceoverlay', 'clearall')
+    request('eyesstate', 'reset')
     maker.load(tpl_name)
     s_rel = maker.load(name)
-    time.sleep(0.45)
+    request('eyesstate', 'reset')
+    time.sleep(0.75)
     ab_rel = face_v2.read_face_abmx()
     ex_rel = maker.extras()
     assert np.allclose(s_rel, sliders, atol=1e-6, rtol=0), 'Reload slider mismatch'

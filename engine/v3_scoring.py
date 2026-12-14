@@ -114,15 +114,26 @@ def decomposed_scores(target_rgb, cand_rgb, target_hair_prof=None, multi_angle_r
 
     neck_de = neck_jaw_delta_e(cand_rgb)
     h_drift = hue_drift(target_rgb, cand_rgb)
+    t_ue_gap = undereye_luma_gap(target_rgb)
     ue_gap = undereye_luma_gap(cand_rgb)
+    excess_ue_gap = max(0.0, ue_gap - max(t_ue_gap + 1.5, 5.5))
     clip_pct = highlight_clip_pct(cand_rgb)
 
-    # Skin naturalness penalty
+    t_aeg = eye_studio.extract_aegyosal_profile(target_rgb)
+    c_aeg = eye_studio.extract_aegyosal_profile(cand_rgb)
+    aegyosal_score = float(np.clip(
+        1.0
+        - abs(c_aeg['fold_depth'] - t_aeg['fold_depth']) / 24.0
+        - 0.5 * abs(c_aeg['roll_relief'] - t_aeg['roll_relief']) / 14.0,
+        0.0, 1.0,
+    ))
+
+    # Skin naturalness penalty (use excess undereye shadow over target so true 卧蚕 isn't penalized)
     skin_score = float(np.clip(
         1.0
         - max(0.0, neck_de - 2.5) / 14.0
         - max(0.0, h_drift - 4.0) / 16.0
-        - max(0.0, ue_gap - 5.5) / 15.0
+        - excess_ue_gap / 15.0
         - max(0.0, clip_pct - 2.0) / 18.0,
         0.0, 1.0,
     ))
@@ -141,12 +152,13 @@ def decomposed_scores(target_rgb, cand_rgb, target_hair_prof=None, multi_angle_r
     eye_score = float(reg.get('eyes', 0.0))
     brow_score = _brow_patch_corr(target_rgb, cand_rgb)
     overall = float(
-        0.54 * ds['ensemble']
+        0.53 * ds['ensemble']
         + 0.14 * eye_score
         + 0.10 * brow_score
         + 0.10 * bone_score
-        + 0.07 * hair_iou
-        + 0.05 * skin_score
+        + 0.06 * hair_iou
+        + 0.04 * skin_score
+        + 0.03 * aegyosal_score
     )
 
     warnings = []
@@ -154,8 +166,8 @@ def decomposed_scores(target_rgb, cand_rgb, target_hair_prof=None, multi_angle_r
         warnings.append(f'neck_deltaE={neck_de:.2f}>6.5')
     if h_drift > 11.0:
         warnings.append(f'hue_drift={h_drift:.2f}>11.0')
-    if ue_gap > 11.0:
-        warnings.append(f'undereye_shadow={ue_gap:.2f}>11.0')
+    if excess_ue_gap > 6.0:
+        warnings.append(f'excess_undereye={excess_ue_gap:.2f}>6.0')
     if clip_pct > 5.0:
         warnings.append(f'highlight_clip={clip_pct:.1f}%>5.0%')
 
@@ -166,12 +178,14 @@ def decomposed_scores(target_rgb, cand_rgb, target_hair_prof=None, multi_angle_r
         bone_score=round(bone_score, 4),
         eye_score=round(eye_score, 4),
         brow_score=round(brow_score, 4),
+        aegyosal_score=round(aegyosal_score, 4),
         hair_contour_score=round(hair_iou, 4),
         skin_quality_score=round(skin_score, 4),
         multi_angle_score=round(multi_angle, 4),
         neck_delta_e=round(neck_de, 2),
         hue_drift=round(h_drift, 2),
         undereye_gap=round(ue_gap, 2),
+        excess_undereye_gap=round(excess_ue_gap, 2),
         highlight_clip_pct=round(clip_pct, 2),
         overall=round(overall, 4),
         guardrail_ok=(len(warnings) == 0),
@@ -185,7 +199,9 @@ def guardrail_accept(prev_scores, cand_scores, freeze_bones=False):
         return False, 'neck_mismatch'
     if cand_scores['hue_drift'] > max(12.0, prev_scores['hue_drift'] + 3.0):
         return False, 'hue_drift'
-    if cand_scores['undereye_gap'] > max(12.0, prev_scores['undereye_gap'] + 3.0):
+    ex_prev = prev_scores.get('excess_undereye_gap', prev_scores['undereye_gap'])
+    ex_cand = cand_scores.get('excess_undereye_gap', cand_scores['undereye_gap'])
+    if ex_cand > max(7.0, ex_prev + 3.0):
         return False, 'undereye_dark'
     if cand_scores.get('highlight_clip_pct', 0.0) > max(6.0, prev_scores.get('highlight_clip_pct', 0.0) + 3.0):
         return False, 'highlight_clip'

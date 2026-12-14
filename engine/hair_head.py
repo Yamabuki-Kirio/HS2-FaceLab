@@ -327,7 +327,16 @@ def _hair_combo_score(target_prof, cand_rgb, emb_t):
         fh_match = 1.0 - min(1.0, 0.60 * fd_err + 0.40 * cw_err)
         brow_err = float(np.mean(np.abs(np.array(cp['brow_vis']) - np.array(target_prof['brow_vis']))))
         brow_match = 1.0 - min(1.0, brow_err * 1.4)
-        dither_pen = max(0.0, float(cp['dither_noise']) - float(target_prof.get('dither_noise', 8.0)) - 4.0) / 25.0
+        dither_pen = max(0.0, float(cp['dither_noise']) - float(target_prof.get('dither_noise', 8.0)) - 1.2) / 16.0
+        k_close = np.ones((11, 11), np.uint8)
+        t_hm = cv2.morphologyEx(target_prof['hair_mask'].astype(np.uint8), cv2.MORPH_CLOSE, k_close)[75:445] > 0
+        c_hm = cv2.morphologyEx(cp['hair_mask'].astype(np.uint8), cv2.MORPH_CLOSE, k_close)[75:445] > 0
+        side_x = (np.arange(512) < 185) | (np.arange(512) > 327)
+        t_thr = max(168.0, float(np.mean(target_prof['hair_rgb'])) + 115.0)
+        c_thr = max(168.0, float(np.mean(cp['hair_rgb'])) + 115.0)
+        t_dots = int((t_hm & side_x[None, :] & (target_prof['warped_rgb'][75:445].min(axis=2) > t_thr)).sum())
+        c_dots = int((c_hm & side_x[None, :] & (cp['warped_rgb'][75:445].min(axis=2) > c_thr)).sum())
+        tie_dot_pen = (0.08 if c_dots >= 15 else 0.06) if (t_dots < 2 and c_dots >= 2) else 0.0
         low_pen = float(np.mean(np.abs(np.array(cp['lower_occ']) - np.array(target_prof['lower_occ']))))
         t_ns = float(0.5 * (t_s[20:26, 9:13].mean() + t_s[20:26, 19:23].mean()))
         c_ns = float(0.5 * (c_s[20:26, 9:13].mean() + c_s[20:26, 19:23].mean()))
@@ -335,7 +344,7 @@ def _hair_combo_score(target_prof, cand_rgb, emb_t):
         col_diff = float(np.linalg.norm(np.array(cp['hair_rgb'], np.float32) - np.array(target_prof['hair_rgb'], np.float32)))
         hair_col_match = 1.0 - min(1.0, col_diff / 85.0)
     except ValueError:
-        iou, fh_match, brow_match, hair_col_match, dither_pen, low_pen, neck_gap_pen = 0.0, 0.0, 0.0, 0.0, 0.1, 0.2, 0.2
+        iou, fh_match, brow_match, hair_col_match, dither_pen, tie_dot_pen, low_pen, neck_gap_pen = 0.0, 0.0, 0.0, 0.0, 0.1, 0.0, 0.2, 0.2
     obj = (
         0.45 * float(ds['ensemble'])
         + 0.14 * eye_reg
@@ -344,7 +353,8 @@ def _hair_combo_score(target_prof, cand_rgb, emb_t):
         + 0.10 * brow_match
         + 0.07 * hair_col_match
         - 0.14 * neck_gap_pen
-        - 0.08 * dither_pen
+        - 0.12 * dither_pen
+        - tie_dot_pen
         - 0.06 * low_pen
     )
     return obj, ds, iou, fh_match

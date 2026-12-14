@@ -117,6 +117,49 @@ def extract_eye_profile(target_rgb):
         iris_vert_offset=float(np.mean(v_offsets)),
         catchlight=dict(x=float(hl_xy[0]), y=float(hl_xy[1]), peak_luma=hl_peak),
         sclera_luma=sc_luma,
+        aegyosal=extract_aegyosal_profile(target_rgb),
+    )
+
+
+def extract_aegyosal_profile(rgb):
+    """Measure under-eye aegyo-sal (卧蚕) vertical cushion relief & lower crease depth in 512x512 IPD frame."""
+    fallback = dict(fold_depth=6.0, roll_relief=2.0, peak_dy=4, trough_dy=10, strength=0.0)
+    aligned = identity._align_512(rgb)
+    if aligned is None:
+        return fallback
+    res = detectors()[1].process(aligned).multi_face_landmarks or []
+    if not res:
+        return fallback
+    pts = np.array([(lm.x * 512.0, lm.y * 512.0) for lm in res[0].landmark], dtype=np.float32)
+    lab_l = cv2.cvtColor(aligned, cv2.COLOR_RGB2LAB)[..., 0].astype(np.float32)
+
+    strip = []
+    for dy in range(0, 27):
+        vals = []
+        for idx in (145, 374):
+            cx = int(round(np.clip(pts[idx, 0], 10, 501)))
+            cy = int(round(np.clip(pts[idx, 1] + dy, 2, 509)))
+            vals.append(float(lab_l[cy - 1:cy + 2, cx - 9:cx + 10].mean()))
+        strip.append(float(np.mean(vals)))
+
+    cheek_l = float(np.mean(strip[22:27]))
+    peak_rel = int(np.argmax(strip[2:9]))
+    peak_dy = 2 + peak_rel
+    crest_l = float(strip[peak_dy])
+    trough_start = max(peak_dy + 2, 7)
+    trough_rel = int(np.argmin(strip[trough_start:19]))
+    trough_dy = trough_start + trough_rel
+    trough_l = float(strip[trough_dy])
+
+    fold_depth = max(0.0, cheek_l - trough_l)
+    roll_relief = max(0.0, crest_l - trough_l)
+    strength = float(np.clip((fold_depth - 6.0) / 22.0, 0.0, 1.0))
+    return dict(
+        fold_depth=round(fold_depth, 2),
+        roll_relief=round(roll_relief, 2),
+        peak_dy=int(peak_dy),
+        trough_dy=int(trough_dy),
+        strength=round(strength, 3),
     )
 
 
@@ -243,7 +286,7 @@ def _crop_eyes_rgb(rgb):
     return aligned[192:268, 138:374]
 
 
-def eye_focus_score(target_rgb, cand_rgb, target_prof, emb_t):
+def eye_focus_score(target_rgb, cand_rgb, target_prof, emb_t, include_aegyosal=False):
     """Measure eye likeness using aligned ocular gradient/patch + Dual-Identity + iris proportion."""
     emb_c = identity.dual_embedding(cand_rgb)
     ds = identity.dual_similarity(emb_c, emb_t)
@@ -265,6 +308,7 @@ def eye_focus_score(target_rgb, cand_rgb, target_prof, emb_t):
     size_pen = 0.0
     iris_col_pen = 0.0
     hl_bonus = 0.0
+    aeg_pen = 0.0
     try:
         cp = extract_eye_profile(cand_rgb)
         size_pen = (
@@ -278,6 +322,13 @@ def eye_focus_score(target_rgb, cand_rgb, target_prof, emb_t):
         c_peak = float(cp.get('catchlight', {}).get('peak_luma', 0.0))
         if t_peak > 140.0:
             hl_bonus = 0.015 if c_peak > 145.0 else -0.010
+        t_aeg = target_prof.get('aegyosal', {}) if include_aegyosal else None
+        c_aeg = cp.get('aegyosal', {}) if include_aegyosal else None
+        if t_aeg and c_aeg:
+            aeg_pen = (
+                abs(float(c_aeg.get('fold_depth', 6.0)) - float(t_aeg.get('fold_depth', 6.0))) / 30.0
+                + 0.5 * abs(float(c_aeg.get('roll_relief', 2.0)) - float(t_aeg.get('roll_relief', 2.0))) / 18.0
+            )
     except ValueError:
         size_pen = 0.25
         iris_col_pen = 0.15
@@ -290,6 +341,7 @@ def eye_focus_score(target_rgb, cand_rgb, target_prof, emb_t):
         + hl_bonus
         - 0.10 * size_pen
         - 0.08 * iris_col_pen
+        - (0.10 * aeg_pen if include_aegyosal else 0.0)
     )
     return obj, ds, eye_reg
 
@@ -359,7 +411,7 @@ def optimize_eyes_live(
     cur_u = ['UNSET']
     history = []
 
-    def evaluate_state(tag, s_val, ab_val, ap_val, u_png):
+    def evaluate_state(tag, s_val, ab_val, ap_val, u_png, include_aegyosal=False):
         eval_idx[0] += 1
         u_str = str(u_png) if u_png is not None else None
         if cur_u[0] != u_str:
@@ -371,7 +423,7 @@ def optimize_eyes_live(
             apply_abmx_fn(ab_val)
         p = render_fn(f'v3e_{eval_idx[0]}_{tag}', s_val, 0.16)
         rr = image(p)
-        obj, ds, eye_reg = eye_focus_score(target_rgb, rr, prof, emb_t)
+        obj, ds, eye_reg = eye_focus_score(target_rgb, rr, prof, emb_t, include_aegyosal=include_aegyosal)
         history.append(dict(
             tag=tag, path=str(p), obj=float(obj), ens=float(ds['ensemble']),
             arc=float(ds['arcface']), eye_reg=float(eye_reg),
@@ -379,8 +431,8 @@ def optimize_eyes_live(
         ))
         return obj, ds, eye_reg
 
-    def _accept(o, ds, cur_best_obj, cur_best_ds, margin=0.0005):
-        if float(ds['ensemble']) < float(cur_best_ds['ensemble']) - 0.0004:
+    def _accept(o, ds, cur_best_obj, cur_best_ds, margin=0.0005, ens_tol=0.0004):
+        if float(ds['ensemble']) < float(cur_best_ds['ensemble']) - ens_tol:
             return False
         return o > cur_best_obj + margin
 
@@ -431,7 +483,7 @@ def optimize_eyes_live(
             if all(cand.get(k) == best_ap.get(k) for k in upd):
                 continue
             o, ds, er = evaluate_state(f'{gname}_{tag}'.replace('.', ''), best_s, best_ab, cand, best_u)
-            if _accept(o, ds, best_obj, best_ds, margin=0.0008):
+            if _accept(o, ds, best_obj, best_ds, margin=0.0008, ens_tol=0.0008):
                 best_obj, best_ds, best_ereg = o, ds, er
                 best_ap = cand
                 picked = f'{gname}={tag}'
@@ -454,6 +506,27 @@ def optimize_eyes_live(
                     best_obj, best_ds, best_ereg, best_s = o, ds, er, cs
                     changes.append(f's{idx}{"+" if sgn > 0 else "-"}')
                     break
+
+    # 4. Gentle 3D lower-lid normal-map sweep isolated to aeg_pen so core eye & iris remain untouched
+    aeg_str = float(prof.get('aegyosal', {}).get('strength', 0.0))
+    if aeg_str >= 0.25:
+        best_aeg_obj, _, _ = evaluate_state('aeg_base', best_s, best_ab, best_ap, best_u, include_aegyosal=True)
+        picked_aeg = None
+        for did, pw in [(0, 0.0), (14, 0.30), (15, 0.25), (15, 0.35), (15, 0.45), (16, 0.30), (16, 0.45)]:
+            cand = dict(best_ap, detailId=did, detailPower=pw)
+            if cand.get('detailId') == best_ap.get('detailId') and abs(float(cand.get('detailPower', 0.0)) - float(best_ap.get('detailPower', 0.0))) < 1e-4:
+                continue
+            tag = f'{did}_{int(pw * 100)}'
+            o, ds, er = evaluate_state(f'aegyosal_detail_{tag}', best_s, best_ab, cand, best_u, include_aegyosal=True)
+            if o > best_aeg_obj + 0.0005 and float(ds['ensemble']) >= float(best_ds['ensemble']) - 0.0020:
+                best_aeg_obj, best_ds, best_ereg = o, ds, er
+                best_ap = cand
+                picked_aeg = f'aegyosal_detail={tag}'
+        if picked_aeg:
+            changes.append(picked_aeg)
+    else:
+        best_ap['detailId'] = 0
+        best_ap['detailPower'] = 0.0
 
     # Save Top-9 distinct eye candidates for UI Eye 9-Grid
     grid_dir = out_dir / 'eye_grid'

@@ -53,3 +53,13 @@ test_locks.py 第 3 轮实测锁定眼睛和眉毛并启用 ABMX。保留首选�
     - `python -X utf8 test_body_ui.py`：PASSED（`UI SMOKE TEST PASSED: 20261214-100508-ed1ca`）。
   - 【待用户本人神似度验收】
     - 请在 `Honey Select 2` 实机或 `facelab.py` 中对 `workspace/v3/v3_card_pure.png`、`workspace/v3/v3_card_overlay.png` 与 `workspace/v3/v3_unified_face_body.png` 进行最终主观审美与神似度验收。
+30: 2026-12-14 FaceLab v3.2 卧蚕（大眼袋视觉放大感）恢复与头发/眼肤视觉精修。
+  - 【根因定位与算法升级】
+    - 卧蚕垂直折叠测度与闭环防退化（`engine/eye_studio.py`、`engine/appearance.py`、`engine/v3_scoring.py`、`tools/run_v3_eyes.py`）：实测定位眼裂轮廓本身已贴近目标，导致“神似偏小”的主因为分区 UV 采样与泪沟提亮压平了目标原照的大卧蚕（`Target fold_depth=26.78, roll_relief=4.96` vs 旧版偏平 `fold_depth=13.69`）。新增 `extract_aegyosal_profile`（512×512 瞳距对齐框下睑 `L*` 隆起峰值与下缘沟谷差）、将 `aeg_pen` 隔离至后置 3D `detailId`（14–16 `目元補助`）微调以免误伤核心虹膜/高光、`calibrate_skin_exposure` 改为保留当前 `detailId`/`detailPower`，并在 `v3_scoring.py` 中接入以目标照为基准的 `excess_undereye_gap` 与 `aegyosal_score` 防误杀真卧蚕；同时为 `run_v3_eyes.py` 重载校验补充 `eyesstate reset` 稳态等待。
+    - 下睑卧蚕贴图手术级保护（`engine/face_overlay.py`）：在 `match_skin_lab_global` 与 `build_regional_face_overlay` 的颧骨参考区 `cheek_m` 剔除卧蚕沟缘点（`117/118/346/347`）并温和抑制过红泛紫（`red_ex` threshold `1.5`, factor `0.32`）；将 `_build_regional_alpha` 与 `feat_keep` 严格限定于上下睑与下睑卧蚕区域（不侵入上眼眶以免产生暗圈），并将 `shadow_lift` 泪沟提亮下移 `+9 px` 至卧蚕沟下缘按 `1 - 0.80 * aeg_str` 衰减，保留自然立体的原照卧蚕凸起与暗折而不过度拉高反差。
+    - 发型细碎散丝与双马尾皮筋/编发白珠抑制（`engine/hair_head.py`）：收紧下部毛躁高频抖动惩罚 `dither_pen`（死区 `1.2`，权重 `0.12`），新增全发廓（`y=75..445` 侧区闭合发掩膜）相对高亮配饰检测 `tie_dot_pen`，自动剔除 `B=0` 毛躁散丝、`B=18` 双马尾白发圈及 `S=7` 侧编发白珠。
+  - 【HS2 实机全链路验收结果】
+    - 阶段 A（`tools/run_v3_eyes.py`）：`clip_pct=0.0%`，`eye_obj` 0.3271→0.3381，`eye_reg` 0.487→0.500，带发 `Full Hair-On V3 Ens=0.3111 / Arc=0.3225 / EyeReg=0.497`（均优于同机 `V2 0.2867 / 0.3068 / 0.446`），`faceMAE=0.3119`。
+    - 阶段 B（`tools/run_v3_hair.py`）：实机优选干净自然披肩碎发 `B=19 F=12 S=2`（`headscale=[1.0, 1.0, 1.0]`，`smooth=0.34`，`Ens=0.3098`，重载 `faceMAE=0.2908`），`hair_audit_sheet.png` 全视角无皮筋与白点穿帮。
+    - 阶段 C（`tools/run_v3_skin_brow.py`）：优选 `harmonized_bal`，`Card A Ens=0.3159`（`MAE=0.290`），`Card B` 导出 `NeckDE=4.01`、`clip=0.16%`、`guardrail_ok=True`、`MAE=0.055`，重载 `v3_card_overlay_reload.png` 实测 `Ens=0.6137`（`SFace=0.6176`, `ArcFace=0.6111`, `Nose=0.6810`），卧蚕指标 **`fold_depth=21.13` / `roll_relief=6.33`**（vs Target `26.78 / 4.96`、V2_B `18.43 / 2.53`、纯3D V3_A `7.32 / 0.75`）；经 `diag_aegyosal.png`、`skin_brow_audit_sheet.png` 与 `final_v2_vs_v3.png` 放大目视核验，下睑卧蚕饱满自然、上眼眶无暗圈。
+    - 阶段 F & UI 回归：`python -X utf8 tools/verify_v3_final.py` PASSED（`cross_head2_short sr_arc=0.9957`, `cross_head1_bob sr_arc=0.996`，162.0 cm 融合卡重载实测 `162.03 cm`, `headscale=[1.0, 1.0, 1.0]`）；`python -X utf8 test_v3_ui.py` PASSED（`V3 UI & STATE INTEGRATION TEST PASSED!`）。

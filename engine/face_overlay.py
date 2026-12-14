@@ -196,7 +196,7 @@ def match_skin_lab_global(warped_rgb, hs2_rgb, pr, mode='over', skin_color=None)
     r_lab = cv2.cvtColor(hs2_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
 
     cheek_m = np.zeros((h, w), dtype=np.uint8)
-    for c_idx in ([117, 118, 101, 205, 187, 123], [346, 347, 330, 425, 411, 352]):
+    for c_idx in ([101, 50, 205, 187, 123, 116], [330, 280, 425, 411, 352, 345]):
         cv2.fillPoly(cheek_m, [np.round(pr[c_idx]).astype(np.int32)], 1)
     luma_w = warped_rgb @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
     valid = (cheek_m > 0) & (luma_w > 75.0)
@@ -222,15 +222,15 @@ def match_skin_lab_global(warped_rgb, hs2_rgb, pr, mode='over', skin_color=None)
     out_lab[..., 1] = np.clip((w_lab[..., 1] - w_med[1]) * gain_a + r_med[1], 0.0, 255.0)
     out_lab[..., 2] = np.clip((w_lab[..., 2] - w_med[2]) * gain_b + r_med[2], 0.0, 255.0)
 
-    # Suppress reddish under-eye crescent so HS2 lower eyelid detail doesn't double into red puffy bags
+    # Softly temper only excessive crimson under-eye redness while keeping warm aegyo-sal volume intact
     undereye = np.zeros((h, w), dtype=np.float32)
     for lo_idx in ([33, 7, 163, 144, 145, 153, 154, 155, 133],
                    [263, 249, 390, 373, 374, 380, 381, 382, 362]):
         pts_u = np.round(pr[lo_idx] + np.array([0.0, 8.0], dtype=np.float32)).astype(np.int32)
         cv2.polylines(undereye, [pts_u], False, 1.0, thickness=8)
     undereye = cv2.GaussianBlur(undereye, (15, 15), 4.5)
-    red_ex = np.maximum(0.0, out_lab[..., 1] - r_med[1])
-    out_lab[..., 1] = np.clip(out_lab[..., 1] - 0.48 * undereye * red_ex, 0.0, 255.0)
+    red_ex = np.maximum(0.0, out_lab[..., 1] - r_med[1] - 1.5)
+    out_lab[..., 1] = np.clip(out_lab[..., 1] - 0.32 * undereye * red_ex, 0.0, 255.0)
 
     out_rgb = cv2.cvtColor(np.round(out_lab).astype(np.uint8), cv2.COLOR_LAB2RGB).astype(np.float32)
 
@@ -552,8 +552,8 @@ def _build_regional_alpha(h, w, pr, base_mask, skin_opacity=0.72, eye_opacity=0.
 
     eye_zone = np.zeros((h, w), dtype=np.float32)
     for e_idx in (
-        [226, 247, 30, 29, 27, 28, 56, 190, 243, 112, 26, 22, 23, 24, 110, 25],
-        [446, 467, 260, 259, 257, 258, 286, 414, 463, 341, 256, 252, 253, 254, 339, 255],
+        [226, 247, 30, 29, 27, 28, 56, 190, 243, 128, 121, 120, 119, 118, 117, 111],
+        [446, 467, 260, 259, 257, 258, 286, 414, 463, 357, 350, 349, 348, 347, 346, 340],
     ):
         cv2.fillPoly(eye_zone, [np.round(pr[e_idx]).astype(np.int32)], 1.0)
     eye_zone = cv2.GaussianBlur(eye_zone, (15, 15), 4.5) * base_mask
@@ -604,6 +604,11 @@ def build_regional_face_overlay(
 
     use_photo_brows = (brow_opacity is not None and float(brow_opacity) > 0.15) or (not exclude_brows)
     t_in, sr_used, sr_arc = enhance_lowres_cpu(target_rgb)
+    from . import eye_studio
+    try:
+        aeg_prof = eye_studio.extract_aegyosal_profile(t_in)
+    except Exception:
+        aeg_prof = dict(fold_depth=6.0, roll_relief=2.0, strength=0.0)
     warped, pr = warp_photo_to_render(_preprocess_target(t_in), hs2_rgb)
     clean_warped = inpaint_hair_strands(warped, pr, include_brows=use_photo_brows)
 
@@ -632,8 +637,8 @@ def build_regional_face_overlay(
 
     feat_keep = np.zeros((h, w), dtype=np.float32)
     f_lists = [
-        [33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7],
-        [362, 398, 384, 385, 386, 387, 388, 466, 263, 249, 390, 373, 374, 380, 381, 382],
+        [33, 246, 161, 160, 159, 158, 157, 173, 133, 128, 121, 120, 119, 118, 117, 111],
+        [362, 398, 384, 385, 386, 387, 388, 466, 263, 340, 346, 347, 348, 349, 350, 357],
         [98, 97, 2, 326, 327, 278, 344, 440, 4, 220, 115, 48],
         [61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146],
     ]
@@ -647,7 +652,7 @@ def build_regional_face_overlay(
     feat_keep = cv2.GaussianBlur(cv2.dilate(feat_keep, np.ones((9, 9), np.uint8)), (17, 17), 5.0)
 
     cheek_m = np.zeros((h, w), dtype=np.uint8)
-    for c_idx in ([117, 118, 101, 205, 187, 123], [346, 347, 330, 425, 411, 352]):
+    for c_idx in ([101, 50, 205, 187, 123, 116], [330, 280, 425, 411, 352, 345]):
         cv2.fillPoly(cheek_m, [np.round(pr[c_idx]).astype(np.int32)], 1)
     goal_lab = cv2.cvtColor(eq_goal, cv2.COLOR_RGB2LAB).astype(np.float32)
     hs2_lab = cv2.cvtColor(hs2_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
@@ -660,28 +665,37 @@ def build_regional_face_overlay(
     albedo_lab[..., 1] = np.clip(goal_lab[..., 1] - 0.65 * flat_w * (cv2.GaussianBlur(goal_lab[..., 1], (0, 0), 24.0) - h_med[1]), 0.0, 255.0)
     albedo_lab[..., 2] = np.clip(goal_lab[..., 2] - 0.65 * flat_w * (cv2.GaussianBlur(goal_lab[..., 2], (0, 0), 24.0) - h_med[2]), 0.0, 255.0)
 
-    # Soft-knee highlight compression + gentle nose-bridge anti-glare (prevents Maker highlight blowout)
+    # Soft-knee highlight compression + gentle nose-bridge anti-glare (protect feature crests such as 卧蚕!)
     hi_ex = np.maximum(0.0, albedo_lab[..., 0] - (h_med[0] + 4.0))
-    albedo_lab[..., 0] = np.clip(albedo_lab[..., 0] - 0.48 * hi_ex, 0.0, 255.0)
+    albedo_lab[..., 0] = np.clip(albedo_lab[..., 0] - 0.48 * (1.0 - 0.55 * feat_keep) * hi_ex, 0.0, 255.0)
     nose_m = np.zeros((h, w), dtype=np.float32)
     cv2.polylines(nose_m, [np.round(pr[[168, 6, 197, 195, 5, 4, 1]]).astype(np.int32)], False, 1.0, thickness=12)
     nose_m = cv2.GaussianBlur(nose_m, (19, 19), 5.5)
     hs2_nose_ex = np.maximum(0.0, cv2.GaussianBlur(hs2_lab[..., 0], (0, 0), 7.0) - h_med[0])
     albedo_lab[..., 0] = np.clip(albedo_lab[..., 0] - 0.40 * nose_m * hs2_nose_ex, 0.0, 255.0)
 
-    # Subtle shadow lift on tear troughs, nostril wings, & mouth corners without pale crescents
+    # Tear-trough lift strictly below the 卧蚕 crease so natural photo cushion is preserved without overshoot
+    aeg_str = float(aeg_prof.get('strength', 0.0))
+
     if shadow_lift > 0.01:
-        sh_zone = np.zeros((h, w), dtype=np.float32)
+        ue_zone = np.zeros((h, w), dtype=np.float32)
         for s_pts in (
-            pr[[111, 117, 118, 119, 120, 121]] + np.array([0.0, 3.0], np.float32),
-            pr[[340, 346, 347, 348, 349, 350]] + np.array([0.0, 3.0], np.float32),
+            pr[[111, 117, 118, 119, 120, 121]] + np.array([0.0, 9.0], np.float32),
+            pr[[340, 346, 347, 348, 349, 350]] + np.array([0.0, 9.0], np.float32),
+        ):
+            cv2.polylines(ue_zone, [np.round(s_pts).astype(np.int32)], False, 1.0, thickness=6)
+        ue_zone = cv2.GaussianBlur(ue_zone, (15, 15), 4.5) * (1.0 - 0.80 * aeg_str)
+
+        naso_zone = np.zeros((h, w), dtype=np.float32)
+        for s_pts in (
             pr[[48, 115, 220, 98]],
             pr[[278, 344, 440, 327]],
             pr[[61, 146, 91]],
             pr[[291, 375, 321]],
         ):
-            cv2.polylines(sh_zone, [np.round(s_pts).astype(np.int32)], False, 1.0, thickness=6)
-        sh_zone = cv2.GaussianBlur(sh_zone, (15, 15), 4.5)
+            cv2.polylines(naso_zone, [np.round(s_pts).astype(np.int32)], False, 1.0, thickness=6)
+        naso_zone = cv2.GaussianBlur(naso_zone, (15, 15), 4.5)
+        sh_zone = np.clip(ue_zone + naso_zone, 0.0, 1.0)
         deficit = np.maximum(0.0, (h_med[0] - 4.0) - albedo_lab[..., 0])
         albedo_lab[..., 0] = np.clip(albedo_lab[..., 0] + float(shadow_lift) * 0.38 * sh_zone * deficit, 0.0, 255.0)
 
