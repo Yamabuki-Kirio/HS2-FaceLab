@@ -6,6 +6,8 @@
 ![Inference](https://img.shields.io/badge/Inference-CPU%20(ONNX%20%2B%20MediaPipe)-success)
 ![Version](https://img.shields.io/badge/Version-v3.1-brightgreen)
 
+> **开发初衷**：深受 FDE 单图捏脸思路的启发，但原工具已长期停更，既缺少游戏内实机预览与对比，眼神、发型、贴图和身材也仍需大量手动精修——于是做了这套能直接在 HS2 编辑器里边看边调的实机闭环工具。
+
 **HS2 FaceLab & BodyLab** 是一套面向 **Honey Select 2（HS2）** 的实机闭环捏人工具（桌面端 + CLI + BepInEx 插件）：直接驱动游戏内女性角色编辑器进行 Render-to-Photo 迭代，从单张正脸照片完成骨相、眼神、本机发型与头包脸比例、眉毛及亚光分区 UV 贴图的自动化还原；并支持在不改动已调好脸部数据与贴图的前提下，融合身材照片与目标身高（厘米）导出完整人物卡。
 
 ---
