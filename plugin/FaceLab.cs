@@ -124,6 +124,7 @@ public sealed partial class FaceLab : BaseUnityPlugin {
             case "faceuv":return FaceUv(c,args);
             case "faceoverlay":return FaceOverlay(c,args);
             case "overlaytpl":return OverlayDump(c,args);
+            case "matinspect":return MatInspect(c);
             case "headscale":return HeadScale(c,args);
             case "faceshift":return FaceShift(c,args);
             case "hairtree":return HairTree(c,args);

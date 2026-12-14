@@ -1,6 +1,8 @@
 using System;
 using System.IO;
 using System.Reflection;
+using System.Text;
+using System.Text.RegularExpressions;
 using AIChara;
 using HarmonyLib;
 using KoiSkinOverlayX;
@@ -202,5 +204,95 @@ public sealed partial class FaceLab {
             if (ep != null) { DumpTexToPng(ep, P("v3_tpl_pupil_live.png")); saved++; }
         }
         return "dumped=" + saved;
+    }
+
+    static void InspectRenderer(StringBuilder sb, string label, Renderer r) {
+        if (r == null) {
+            sb.AppendLine(label + "=null");
+            return;
+        }
+        Material[] mats = r.sharedMaterials;
+        if (mats == null || mats.Length == 0) {
+            sb.AppendLine(label + "=nomats");
+            return;
+        }
+        string[] floatProps = new string[] {
+            "_Glossiness", "_Smoothness", "_Metallic", "_BumpScale", "_DetailNormalMapScale",
+            "_Subsurface", "_SSS", "_SpecularPower", "_RimPower", "_SkinGloss", "_OcclusionStrength",
+            "_Alpha", "_Cutoff", "_Parallax", "_SpecularScale", "_Wetness"
+        };
+        string[] colorProps = new string[] {
+            "_Color", "_SpecColor", "_SpecularColor", "_SubsurfaceColor", "_EmissionColor"
+        };
+        string[] texProps = new string[] {
+            "_MainTex", "_BumpMap", "_DetailNormalMap", "_DetailMask", "_OcclusionMap", "_MetallicGlossMap", "_SpecGlossMap"
+        };
+        for (int mi = 0; mi < mats.Length; mi++) {
+            Material m = mats[mi];
+            if (m == null) {
+                sb.AppendLine(label + "[" + mi + "]=null");
+                continue;
+            }
+            string sname = m.shader != null ? m.shader.name : "null";
+            sb.AppendLine(label + "[" + mi + "] mat=" + m.name + " shader=" + sname + " rq=" + m.renderQueue);
+            for (int i = 0; i < floatProps.Length; i++) {
+                string pn = floatProps[i];
+                if (m.HasProperty(pn)) {
+                    sb.AppendLine("  F " + pn + "=" + m.GetFloat(pn).ToString("F4", Inv));
+                }
+            }
+            for (int i = 0; i < colorProps.Length; i++) {
+                string pn = colorProps[i];
+                if (m.HasProperty(pn)) {
+                    Color col = m.GetColor(pn);
+                    sb.AppendLine("  C " + pn + "=" + string.Format(Inv, "{0:F3},{1:F3},{2:F3},{3:F3}", col.r, col.g, col.b, col.a));
+                }
+            }
+            for (int i = 0; i < texProps.Length; i++) {
+                string pn = texProps[i];
+                if (m.HasProperty(pn)) {
+                    Texture tx = m.GetTexture(pn);
+                    sb.AppendLine("  T " + pn + "=" + (tx != null ? (tx.name + "(" + tx.width + "x" + tx.height + ")") : "null"));
+                }
+            }
+        }
+    }
+
+    string MatInspect(ChaControl c) {
+        var sb = new StringBuilder();
+        if (c.cmpFace != null && c.cmpFace.targetCustom != null) {
+            var tc = c.cmpFace.targetCustom;
+            InspectRenderer(sb, "rendHead", tc.rendHead);
+            if (tc.rendEyes != null) {
+                for (int i = 0; i < tc.rendEyes.Length; i++) {
+                    InspectRenderer(sb, "rendEyes" + i, tc.rendEyes[i]);
+                }
+            }
+            InspectRenderer(sb, "rendEyelashes", tc.rendEyelashes);
+        }
+        MonoBehaviour[] comps = c.gameObject.GetComponents<MonoBehaviour>();
+        for (int i = 0; i < comps.Length; i++) {
+            MonoBehaviour mb = comps[i];
+            if (mb == null) continue;
+            Type tp = mb.GetType();
+            string fn = tp.FullName ?? tp.Name;
+            if (fn.IndexOf("MaterialEditor", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                fn.IndexOf("KoiSkinOverlay", StringComparison.OrdinalIgnoreCase) >= 0) {
+                sb.AppendLine("COMP " + fn);
+                MethodInfo[] ms = tp.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                for (int j = 0; j < ms.Length; j++) {
+                    string mn = ms[j].Name;
+                    if (Regex.IsMatch(mn, "^(Set|Get).*Material|^(Set|Get).*Float|^(Set|Get).*Color|^(Set|Get).*Texture|^(Set|Get)RendererProperty")) {
+                        ParameterInfo[] ps = ms[j].GetParameters();
+                        string[] pnames = new string[ps.Length];
+                        for (int k = 0; k < ps.Length; k++) {
+                            pnames[k] = ps[k].ParameterType.Name + " " + ps[k].Name;
+                        }
+                        sb.AppendLine("  M " + mn + "(" + string.Join(", ", pnames) + ")");
+                    }
+                }
+            }
+        }
+        return sb.ToString();
     }
 }

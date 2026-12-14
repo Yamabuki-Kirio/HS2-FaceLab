@@ -78,7 +78,7 @@ class Project:
         if not dst.exists():shutil.copyfile(p,dst)
         if digest(dst)!=self.data['template']:raise ValueError('工作副本已变化')
         return name
-    def capture(self,x,parents,seed,label,z,abmx30=None,appear=None,overlay=None,eye_under=None,brow_under=None,headscale=None,hair_abmx=None):
+    def capture(self,x,parents,seed,label,z,abmx30=None,appear=None,overlay=None,eye_under=None,brow_under=None,headscale=None,hair_abmx=None,eye_over=None):
         self.check()
         i=uid()
         z_arr=np.asarray(z,dtype=np.float32)
@@ -107,11 +107,13 @@ class Project:
                 apply_hair_abmx(hair_abmx,request_fn=maker.request)
             else:
                 reset_hair_abmx(request_fn=maker.request)
-        if overlay is not None or eye_under is not None or brow_under is not None:
+        if overlay is not None or eye_under is not None or brow_under is not None or eye_over is not None:
             from .face_overlay import set_overlay
             maker.request('faceoverlay','clearall')
             if eye_under is not None:
                 set_overlay(self.folder/eye_under['file'],mode='eyeunder')
+            if eye_over is not None:
+                set_overlay(self.folder/eye_over['file'],mode='eyeover')
             if brow_under is not None:
                 set_overlay(self.folder/brow_under['file'],mode='eyebrow')
             if overlay is not None:
@@ -151,6 +153,7 @@ class Project:
         if appear is not None:rec['appear']=appear
         if overlay is not None:rec['overlay']=overlay
         if eye_under is not None:rec['eye_under']=eye_under
+        if eye_over is not None:rec['eye_over']=eye_over
         if brow_under is not None:rec['brow_under']=brow_under
         if headscale is not None:rec['headscale']=list(headscale)
         if hair_abmx:rec['hair_abmx']=hair_abmx
@@ -394,11 +397,22 @@ class Project:
                     set_appear(ap)
             ov=c_item.get('overlay')
             eu=c_item.get('eye_under')
+            eo=c_item.get('eye_over')
             bu=c_item.get('brow_under')
             hs=c_item.get('headscale')
             h_ab=c_item.get('hair_abmx')
             from .face_overlay import set_overlay
-            if eu is not None or bu is not None or hs is not None:
+            if ov is not None or eu is not None or eo is not None or bu is not None:
+                maker.request('faceoverlay','clearall')
+                if eu is not None:
+                    set_overlay(self.folder/eu['file'],mode='eyeunder')
+                if eo is not None:
+                    set_overlay(self.folder/eo['file'],mode='eyeover')
+                if bu is not None:
+                    set_overlay(self.folder/bu['file'],mode='eyebrow')
+                if ov is not None:
+                    set_overlay(self.folder/ov['file'],mode=ov['mode'])
+            elif hs is not None:
                 maker.request('faceoverlay','clearall')
             else:
                 set_overlay(None,'under');set_overlay(None,'over')
@@ -420,7 +434,7 @@ class Project:
             self.report('正在重新加载并检查正脸')
             if h_ab is not None:
                 reset_hair_abmx(list(h_ab.keys()),request_fn=maker.request)
-            if eu is not None or bu is not None or hs is not None:
+            if ov is not None or eu is not None or eo is not None or bu is not None or hs is not None:
                 maker.request('faceoverlay','clearall')
                 maker.request('headscale','reset')
             else:
@@ -456,7 +470,7 @@ class Project:
             err=float(np.abs(region(source)-region(check)).mean())
             if h_ab is not None:
                 reset_hair_abmx(list(h_ab.keys()),request_fn=maker.request)
-            if eu is not None or bu is not None or hs is not None:
+            if ov is not None or eu is not None or eo is not None or bu is not None or hs is not None:
                 maker.request('faceoverlay','clearall')
                 maker.request('headscale','reset')
             else:
@@ -870,6 +884,9 @@ class Project:
     def advance_v3_regional_overlay(self,weights=None):
         from . import v3_project
         return v3_project.run_overlay_stage(self,weights=weights)
+    def advance_v4_materials(self):
+        from . import v4_materials
+        return v4_materials.run_v4_materials_stage(self)
     def run_v3_auto(self,toggles=None,weights=None):
         from . import v3_project
         return v3_project.run_auto_pipeline(self,toggles=toggles,weights=weights)

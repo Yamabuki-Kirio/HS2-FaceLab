@@ -101,6 +101,8 @@ def _preprocess_target(target_rgb):
 
 
 def _eyeball_cut_mask(h, w, pr):
+    scale = max(0.5, float(w) / 512.0)
+    k = max(3, int(round(3 * scale)) | 1)
     cut = np.ones((h, w), dtype=np.float32)
     for e_idx in ([33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7],
                   [362, 398, 384, 385, 386, 387, 388, 466, 263, 249, 390, 373, 374, 380, 381, 382]):
@@ -108,12 +110,13 @@ def _eyeball_cut_mask(h, w, pr):
         c = pts.mean(axis=0)
         poly = np.round(c + 0.92 * (pts - c)).astype(np.int32)
         cv2.fillPoly(cut, [poly], 0.0)
-    return cv2.GaussianBlur(cut, (3, 3), 0.75)
+    return cv2.GaussianBlur(cut, (k, k), 0.75 * scale)
 
 
 def inpaint_hair_strands(warped_rgb, pr, include_brows=True):
     """Detect and cleanly inpaint forehead bangs, glabella, & temple hair using pure skin fill (zero black bleed)."""
     h, w = warped_rgb.shape[:2]
+    scale = max(0.5, float(w) / 512.0)
     luma = warped_rgb @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
 
     cheek_m = np.zeros((h, w), dtype=np.uint8)
@@ -126,14 +129,15 @@ def inpaint_hair_strands(warped_rgb, pr, include_brows=True):
     skin_luma = float(np.median(skin_vals)) if len(skin_vals) else 170.0
     skin_rgb = np.median(skin_px, axis=0) if len(skin_px) else np.array([210.0, 185.0, 165.0], np.float32)
 
-    # Protected anatomical features (eyes + 5px, nostrils, mouth)
+    # Protected anatomical features (eyes, nostrils, mouth)
     prot_eyes = np.zeros((h, w), dtype=np.uint8)
     for e_idx in ([33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7],
                   [362, 398, 384, 385, 386, 387, 388, 466, 263, 249, 390, 373, 374, 380, 381, 382],
                   [61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146],
                   [98, 97, 2, 326, 327, 278, 344, 440, 4, 220, 115, 48]):
         cv2.fillPoly(prot_eyes, [np.round(pr[e_idx]).astype(np.int32)], 1)
-    prot = cv2.dilate(prot_eyes, np.ones((7, 7), np.uint8))
+    k_prot = max(3, int(round(7 * scale)) | 1)
+    prot = cv2.dilate(prot_eyes, np.ones((k_prot, k_prot), np.uint8))
 
     if include_brows:
         # Protect full tapered brow arch including outer tail [46]/[276] (avoid chopped brow ends)
@@ -141,7 +145,8 @@ def inpaint_hair_strands(warped_rgb, pr, include_brows=True):
         for b_idx in ([55, 65, 52, 53, 46, 63, 105, 66, 107],
                       [285, 295, 282, 283, 276, 293, 334, 296, 336]):
             cv2.fillPoly(prot_brows, [np.round(pr[b_idx]).astype(np.int32)], 1)
-        prot |= cv2.dilate(prot_brows, np.ones((3, 3), np.uint8))
+        k_bp = max(3, int(round(3 * scale)) | 1)
+        prot |= cv2.dilate(prot_brows, np.ones((k_bp, k_bp), np.uint8))
 
     # Build strict clean face interior polygon so outside hair corners NEVER leak
     inner_face = np.zeros((h, w), dtype=np.uint8)
@@ -149,15 +154,16 @@ def inpaint_hair_strands(warped_rgb, pr, include_brows=True):
                    152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109]]
     cv2.fillPoly(inner_face, [np.round(face_rim).astype(np.int32)], 1)
 
-    brow_top_y = float(np.min(pr[[70, 63, 105, 66, 107, 336, 296, 334, 293, 300], 1])) - 1.5
+    brow_top_y = float(np.min(pr[[70, 63, 105, 66, 107, 336, 296, 334, 293, 300], 1])) - 1.5 * scale
     eye_bot_y = float(max(pr[145, 1], pr[374, 1]))
     glab_x0 = float(min(pr[107, 0], pr[55, 0]))
     glab_x1 = float(max(pr[336, 0], pr[285, 0]))
 
     # Morph black-hat detects thin wispy dark bangs anywhere on forehead/temples
-    bhat = cv2.morphologyEx(luma, cv2.MORPH_BLACKHAT, np.ones((11, 11), np.uint8))
+    k_bh = max(7, int(round(11 * scale)) | 1)
+    bhat = cv2.morphologyEx(luma, cv2.MORPH_BLACKHAT, np.ones((k_bh, k_bh), np.uint8))
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-    above_fold = yy < (brow_top_y if include_brows else eye_bot_y - 4.0)
+    above_fold = yy < (brow_top_y if include_brows else eye_bot_y - 4.0 * scale)
     hair_interior = (
         (inner_face > 0)
         & (prot == 0)
@@ -167,34 +173,57 @@ def inpaint_hair_strands(warped_rgb, pr, include_brows=True):
             | ((xx >= glab_x0) & (xx <= glab_x1) & (yy < pr[8, 1]) & (luma < 0.85 * skin_luma))
         )
     )
-    hair_mask = cv2.dilate(hair_interior.astype(np.uint8) * 255, np.ones((5, 5), np.uint8))
+    k_hd = max(3, int(round(5 * scale)) | 1)
+    hair_mask = cv2.dilate(hair_interior.astype(np.uint8) * 255, np.ones((k_hd, k_hd), np.uint8))
 
     # Paint exterior (outside face rim) cleanly to skin_rgb FIRST
     out_work = warped_rgb.copy()
-    ext_soft = cv2.GaussianBlur((inner_face == 0).astype(np.float32), (13, 13), 4.0)[..., None]
+    k_ext = max(7, int(round(13 * scale)) | 1)
+    ext_soft = cv2.GaussianBlur((inner_face == 0).astype(np.float32), (k_ext, k_ext), 4.0 * scale)[..., None]
     out_work = np.clip(out_work.astype(np.float32) * (1.0 - ext_soft) + skin_rgb[None, None, :] * ext_soft, 0, 255).astype(np.uint8)
 
-    if np.count_nonzero(hair_mask) < 10:
+    if np.count_nonzero(hair_mask) < int(10 * scale * scale):
         return out_work
 
     # Pure clean-skin normalized convolution with wide support (zero horizontal step lines!)
     w_clean = ((inner_face > 0) & (prot == 0) & (~hair_interior)).astype(np.float32)
-    num = cv2.GaussianBlur(out_work.astype(np.float32) * w_clean[..., None], (35, 35), 11.0)
-    den = cv2.GaussianBlur(w_clean, (35, 35), 11.0)[..., None]
+    k_nc = max(15, int(round(35 * scale)) | 1)
+    num = cv2.GaussianBlur(out_work.astype(np.float32) * w_clean[..., None], (k_nc, k_nc), 11.0 * scale)
+    den = cv2.GaussianBlur(w_clean, (k_nc, k_nc), 11.0 * scale)[..., None]
     mix = np.clip(den / 0.08, 0.0, 1.0)
     skin_local = np.where(den > 1e-4, num / np.maximum(den, 1e-4), skin_rgb[None, None, :])
     skin_fill = np.clip(skin_local * mix + skin_rgb[None, None, :] * (1.0 - mix), 0.0, 255.0)
 
-    soft = cv2.GaussianBlur((hair_mask > 0).astype(np.float32), (15, 15), 4.5)
+    k_sf = max(9, int(round(15 * scale)) | 1)
+    soft = cv2.GaussianBlur((hair_mask > 0).astype(np.float32), (k_sf, k_sf), 4.5 * scale)
     soft = soft * (prot == 0).astype(np.float32)
     soft = soft[..., None]
     out = out_work.astype(np.float32) * (1.0 - soft) + skin_fill * soft
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
-def match_skin_lab_global(warped_rgb, hs2_rgb, pr, mode='over', skin_color=None):
-    """Global cheek-skin LAB transfer + highlight compression, with linear albedo compensation for FaceTex."""
+def compute_lip_target_lab(target_lab, hs2_lab, cheek_mask, lip_mask):
+    """Decouple lip chroma from cheek gain compression by preserving relative lip-to-cheek LAB contrast."""
+    t_ck = np.median(target_lab[cheek_mask > 0], axis=0) if np.count_nonzero(cheek_mask) >= 10 else np.array([185.0, 134.0, 140.0], np.float32)
+    h_ck = np.median(hs2_lab[cheek_mask > 0], axis=0) if np.count_nonzero(cheek_mask) >= 10 else np.array([185.0, 134.0, 140.0], np.float32)
+    t_ck_std = np.maximum(np.std(target_lab[cheek_mask > 0], axis=0), 2.5) if np.count_nonzero(cheek_mask) >= 10 else np.array([10.0, 3.0, 4.0], np.float32)
+    h_ck_std = np.maximum(np.std(hs2_lab[cheek_mask > 0], axis=0), 2.5) if np.count_nonzero(cheek_mask) >= 10 else np.array([10.0, 3.0, 4.0], np.float32)
+
+    l_gain = float(np.clip(h_ck_std[0] / t_ck_std[0], 0.88, 1.08))
+    # Preserve true lip-to-cheek chroma delta gently capped to avoid neon oversaturation
+    lip_lab = np.empty_like(target_lab, dtype=np.float32)
+    lip_lab[..., 0] = np.clip(h_ck[0] + (target_lab[..., 0] - t_ck[0]) * l_gain, 10.0, 245.0)
+    lip_lab[..., 1] = np.clip(h_ck[1] + np.clip(target_lab[..., 1] - t_ck[1], -18.0, 42.0) * 0.96, 95.0, 182.0)
+    lip_lab[..., 2] = np.clip(h_ck[2] + np.clip(target_lab[..., 2] - t_ck[2], -18.0, 30.0) * 0.92, 95.0, 180.0)
+
+    w_l = np.clip(lip_mask, 0.0, 1.0)[..., None]
+    return np.clip(target_lab * (1.0 - w_l) + lip_lab * w_l, 0.0, 255.0)
+
+
+def match_skin_lab_global(warped_rgb, hs2_rgb, pr, mode='over', skin_color=None, lip_decouple=False):
+    """Global cheek-skin LAB transfer + optional lip chroma decoupling preserving real lip hue contrast."""
     h, w = warped_rgb.shape[:2]
+    scale = max(0.5, float(w) / 512.0)
     w_lab = cv2.cvtColor(warped_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
     r_lab = cv2.cvtColor(hs2_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
 
@@ -203,7 +232,7 @@ def match_skin_lab_global(warped_rgb, hs2_rgb, pr, mode='over', skin_color=None)
         cv2.fillPoly(cheek_m, [np.round(pr[c_idx]).astype(np.int32)], 1)
     luma_w = warped_rgb @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
     valid = (cheek_m > 0) & (luma_w > 75.0)
-    if np.count_nonzero(valid) < 25:
+    if np.count_nonzero(valid) < int(25 * scale * scale):
         valid = cheek_m > 0
 
     wp = w_lab[valid]
@@ -225,15 +254,26 @@ def match_skin_lab_global(warped_rgb, hs2_rgb, pr, mode='over', skin_color=None)
     out_lab[..., 1] = np.clip((w_lab[..., 1] - w_med[1]) * gain_a + r_med[1], 0.0, 255.0)
     out_lab[..., 2] = np.clip((w_lab[..., 2] - w_med[2]) * gain_b + r_med[2], 0.0, 255.0)
 
+    if lip_decouple:
+        lip_m = np.zeros((h, w), dtype=np.float32)
+        lip_pts = pr[[61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146]]
+        cv2.fillPoly(lip_m, [np.round(lip_pts).astype(np.int32)], 1.0)
+        k_lip = max(5, int(round(9 * scale)) | 1)
+        lip_m = cv2.GaussianBlur(lip_m, (k_lip, k_lip), 2.5 * scale)
+        lip_target = compute_lip_target_lab(w_lab, r_lab, cheek_m, lip_m)
+        w_l = np.clip(lip_m, 0.0, 1.0)[..., None]
+        out_lab = np.clip(out_lab * (1.0 - w_l) + lip_target * w_l, 0.0, 255.0)
+
     # Softly temper only excessive crimson under-eye redness while keeping warm aegyo-sal volume intact
     undereye = np.zeros((h, w), dtype=np.float32)
     for lo_idx in ([33, 7, 163, 144, 145, 153, 154, 155, 133],
                    [263, 249, 390, 373, 374, 380, 381, 382, 362]):
-        pts_u = np.round(pr[lo_idx] + np.array([0.0, 8.0], dtype=np.float32)).astype(np.int32)
-        cv2.polylines(undereye, [pts_u], False, 1.0, thickness=8)
-    undereye = cv2.GaussianBlur(undereye, (15, 15), 4.5)
-    red_ex = np.maximum(0.0, out_lab[..., 1] - r_med[1] - 1.5)
-    out_lab[..., 1] = np.clip(out_lab[..., 1] - 0.32 * undereye * red_ex, 0.0, 255.0)
+        pts_u = np.round(pr[lo_idx] + np.array([0.0, 8.0 * scale], dtype=np.float32)).astype(np.int32)
+        cv2.polylines(undereye, [pts_u], False, 1.0, thickness=max(3, int(round(8 * scale))))
+    k_ue = max(7, int(round(15 * scale)) | 1)
+    undereye = cv2.GaussianBlur(undereye, (k_ue, k_ue), 4.5 * scale)
+    red_ex = np.maximum(0.0, out_lab[..., 1] - r_med[1] - 1.0)
+    out_lab[..., 1] = np.clip(out_lab[..., 1] - 0.46 * undereye * red_ex, 0.0, 255.0)
 
     out_rgb = cv2.cvtColor(np.round(out_lab).astype(np.uint8), cv2.COLOR_LAB2RGB).astype(np.float32)
 
@@ -245,15 +285,18 @@ def match_skin_lab_global(warped_rgb, hs2_rgb, pr, mode='over', skin_color=None)
     return np.round(out_rgb).astype(np.uint8)
 
 
-def build_core_mask(warped_rgb, pr, mask_style='core', include_brows=True):
-    """Build smooth full-face UV alpha mask excluding temple hair corners, eyeballs, and 1px lip slit."""
+def build_core_mask(warped_rgb, pr, mask_style='core', include_brows=True, keep_closed_lip_seam=True):
+    """Build smooth full-face UV alpha mask excluding temple hair corners, eyeballs, and open mouth cavity only."""
     h, w = warped_rgb.shape[:2]
+    scale = max(0.5, float(w) / 512.0)
     mask = np.zeros((h, w), dtype=np.float32)
 
     if include_brows:
-        # Tight brow arc hugging upper brow hairs (+2.5px max) and pinching temple corners inward
+        # Lift top_poly well above upper brow hairs so 0.97 shrink + Gaussian blur keeps full brow alpha >= 0.90
         brow_arc = pr[[113, 70, 63, 105, 66, 107, 9, 336, 296, 334, 293, 300, 342]].copy()
-        brow_arc[1:-1, 1] -= 2.5
+        brow_arc[1:-1, 1] -= 9.5 * scale
+        brow_arc[0, 1] -= 4.0 * scale
+        brow_arc[-1, 1] -= 4.0 * scale
         top_poly = brow_arc
     else:
         # Strictly follow upper-eyelid crease below eyebrow hair so brow shadow never bleeds into FaceOver
@@ -268,27 +311,38 @@ def build_core_mask(warped_rgb, pr, mask_style='core', include_brows=True):
     if mask_style == 'eye_nose':
         y_cut = float(pr[2, 1] + 0.20 * abs(pr[17, 1] - pr[2, 1]))
         yy = np.arange(h, dtype=np.float32)[:, None]
-        mask *= np.clip((y_cut - yy) / 22.0, 0.0, 1.0)
+        mask *= np.clip((y_cut - yy) / (22.0 * scale), 0.0, 1.0)
 
-    mask = cv2.GaussianBlur(mask, (23, 23), 7.5)
+    k_m = max(11, int(round(23 * scale)) | 1)
+    mask = cv2.GaussianBlur(mask, (k_m, k_m), 7.5 * scale)
 
-    # Cut out eyeball openings strictly + thin 1px inner lip-parting seam only (preserving whole lips & Cupid's bow!)
+    # Cut out eyeball openings strictly; only carve mouth slit when genuinely open so closed lip seam stays crisp
     cut = _eyeball_cut_mask(h, w, pr)
-
     mouth_slit = np.ones((h, w), dtype=np.float32)
-    slit_pts = np.round(pr[[78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308]]).astype(np.int32)
-    cv2.polylines(mouth_slit, [slit_pts], False, 0.0, thickness=1)
-    mouth_slit = cv2.GaussianBlur(mouth_slit, (3, 3), 0.7)
+    mouth_w = max(float(np.linalg.norm(pr[291] - pr[61])), 10.0)
+    mouth_open_h = float(abs(pr[14, 1] - pr[13, 1]))
+    mouth_open_ratio = mouth_open_h / mouth_w
+    if (not keep_closed_lip_seam) or mouth_open_ratio > 0.04:
+        if mouth_open_ratio > 0.04:
+            in_poly = pr[[78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308, 324, 318, 402, 317, 14, 87, 178, 88, 95]]
+            cv2.fillPoly(mouth_slit, [np.round(in_poly).astype(np.int32)], 0.0)
+        else:
+            slit_pts = np.round(pr[[78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308]]).astype(np.int32)
+            cv2.polylines(mouth_slit, [slit_pts], False, 0.0, thickness=1)
+        k_sl = max(3, int(round(3 * scale)) | 1)
+        mouth_slit = cv2.GaussianBlur(mouth_slit, (k_sl, k_sl), 0.7 * scale)
 
     mask *= cut * mouth_slit
     return np.clip(mask, 0.0, 1.0)
 
 
 def build_uv_remap(fuv_path, h=512, w=512, tex_size=1024):
-    """Precompute UV <- screen-space remap LUT + grazing-angle falloff from BakeMesh .fuv."""
+    """Precompute UV <- screen-space remap LUT + grazing-angle falloff from BakeMesh .fuv (scales cleanly to 1024->2048)."""
     verts, tris = read_fuv(fuv_path)
     gx, gy = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
     src_xy = np.stack([gx, gy], axis=-1)
+    sx_scale = float(w) / 512.0
+    sy_scale = float(h) / 512.0
 
     map_xy = np.zeros((tex_size, tex_size, 2), dtype=np.float32)
     falloff_map = np.zeros((tex_size, tex_size), dtype=np.float32)
@@ -299,8 +353,8 @@ def build_uv_remap(fuv_path, h=512, w=512, tex_size=1024):
         mean_f = float(np.mean([v0[4], v1[4], v2[4]]))
         if mean_f <= 0.10:
             continue
-        sx = np.array([v0[2], v1[2], v2[2]], dtype=np.float32)
-        sy = np.array([v0[3], v1[3], v2[3]], dtype=np.float32)
+        sx = np.array([v0[2], v1[2], v2[2]], dtype=np.float32) * sx_scale
+        sy = np.array([v0[3], v1[3], v2[3]], dtype=np.float32) * sy_scale
         if sx.min() < 0 or sx.max() >= w or sy.min() < 0 or sy.max() >= h:
             continue
         ux = np.array([v0[0], v1[0], v2[0]], dtype=np.float32) * tex_size
@@ -337,11 +391,13 @@ def build_uv_remap(fuv_path, h=512, w=512, tex_size=1024):
         falloff=falloff_map,
         valid=valid,
         tex_size=tex_size,
+        work_h=h,
+        work_w=w,
     )
 
 
 def rasterize_with_lut(rgb_512, alpha_512, lut):
-    """Fast (<25ms) UV texture bake using precomputed LUT + border mipmap dilation."""
+    """Fast UV texture bake using precomputed LUT + border mipmap dilation."""
     tex_size = lut['tex_size']
     rgb_u8 = np.clip(rgb_512, 0, 255).astype(np.uint8)
     alp_f = np.clip(alpha_512, 0.0, 1.0).astype(np.float32)
@@ -359,7 +415,8 @@ def rasterize_with_lut(rgb_512, alpha_512, lut):
     rgb = out[..., :3].copy()
     k = np.ones((3, 3), np.uint8)
     val = (alp_u8 > 4).astype(np.uint8)
-    for _ in range(5):
+    n_dil = 7 if tex_size >= 2048 else 5
+    for _ in range(n_dil):
         dil = cv2.dilate(rgb, k)
         vnext = cv2.dilate(val, k)
         fill = (val == 0) & (vnext > 0)
@@ -549,8 +606,16 @@ def enhance_lowres_cpu(rgb, min_face_w=145):
     return rgb, False, arc
 
 
-def _build_regional_alpha(h, w, pr, base_mask, skin_opacity=0.72, eye_opacity=0.88, lip_opacity=0.76, brow_opacity=None, exclude_brows=True):
+def _build_regional_alpha(
+    h, w, pr, base_mask, skin_opacity=0.72, eye_opacity=0.88, lip_opacity=0.76, brow_opacity=None, exclude_brows=True, return_zones=False
+):
     """Compose smooth zonal alpha weights separating eyes, brows, lips, and surrounding skin."""
+    scale = max(0.5, float(w) / 512.0)
+    k_ez = max(7, int(round(15 * scale)) | 1)
+    k_lz = max(7, int(round(15 * scale)) | 1)
+    k_bd = max(3, int(round(7 * scale)) | 1)
+    k_bz = max(7, int(round(13 * scale)) | 1)
+
     alpha = base_mask * float(skin_opacity)
 
     eye_zone = np.zeros((h, w), dtype=np.float32)
@@ -559,12 +624,12 @@ def _build_regional_alpha(h, w, pr, base_mask, skin_opacity=0.72, eye_opacity=0.
         [446, 467, 260, 259, 257, 258, 286, 414, 463, 357, 350, 349, 348, 347, 346, 340],
     ):
         cv2.fillPoly(eye_zone, [np.round(pr[e_idx]).astype(np.int32)], 1.0)
-    eye_zone = cv2.GaussianBlur(eye_zone, (15, 15), 4.5) * base_mask
+    eye_zone = cv2.GaussianBlur(eye_zone, (k_ez, k_ez), 4.5 * scale) * base_mask
 
     lip_zone = np.zeros((h, w), dtype=np.float32)
     lip_pts = pr[[61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146]]
     cv2.fillPoly(lip_zone, [np.round(lip_pts).astype(np.int32)], 1.0)
-    lip_zone = cv2.GaussianBlur(lip_zone, (15, 15), 4.0) * base_mask
+    lip_zone = cv2.GaussianBlur(lip_zone, (k_lz, k_lz), 3.6 * scale) * base_mask
 
     alpha = alpha * (1.0 - eye_zone) + (base_mask * float(eye_opacity)) * eye_zone
     alpha = alpha * (1.0 - lip_zone) + (base_mask * float(lip_opacity)) * lip_zone
@@ -573,13 +638,15 @@ def _build_regional_alpha(h, w, pr, base_mask, skin_opacity=0.72, eye_opacity=0.
     brow_zone = np.zeros((h, w), dtype=np.float32)
     for b_idx in ([70, 63, 105, 66, 107, 55, 65, 52, 53, 46], [300, 293, 334, 296, 336, 285, 295, 282, 283, 276]):
         cv2.fillPoly(brow_zone, [np.round(pr[b_idx]).astype(np.int32)], 1.0)
-    brow_zone = cv2.GaussianBlur(cv2.dilate(brow_zone, np.ones((7, 7), np.uint8)), (13, 13), 3.5)
+    brow_zone = cv2.GaussianBlur(cv2.dilate(brow_zone, np.ones((k_bd, k_bd), np.uint8)), (k_bz, k_bz), 3.5 * scale)
     if brow_op <= 0.01:
         alpha *= (1.0 - np.clip(brow_zone * 0.95, 0.0, 1.0))
     else:
         bz = np.clip(brow_zone, 0.0, 1.0) * base_mask
         alpha = alpha * (1.0 - bz) + (base_mask * brow_op) * bz
 
+    if return_zones:
+        return np.clip(alpha, 0.0, 1.0), lip_zone, np.clip(brow_zone, 0.0, 1.0) * base_mask
     return np.clip(alpha, 0.0, 1.0), lip_zone
 
 
@@ -596,14 +663,28 @@ def build_regional_face_overlay(
     exclude_brows=True,
     brow_opacity=None,
     de_bang=True,
-    iters=5,
-    tex_size=1024,
+    iters=6,
+    tex_size=2048,
+    work_size=None,
+    lip_chroma_decouple=True,
+    preserve_micro_detail=True,
+    regional_feedback=True,
     lut=None,
 ):
-    """V3 Regional Youthful Overlay: de-banged, matte-calibrated, optional soft brow harmonization."""
-    h, w = hs2_rgb.shape[:2]
-    if lut is None:
-        lut = build_uv_remap(fuv_path, h=h, w=w, tex_size=tex_size)
+    """V4 High-Fidelity Regional Overlay: 1024->2048 UV, decoupled lips, blush & micro-detail preservation, localized feedback."""
+    if lut is not None:
+        tex_size = int(lut.get('tex_size', tex_size))
+        h = int(lut.get('work_h', hs2_rgb.shape[0]))
+        w = int(lut.get('work_w', hs2_rgb.shape[1]))
+    else:
+        if work_size is None:
+            w = h = 1024 if int(tex_size) >= 2048 else hs2_rgb.shape[0]
+        else:
+            w = h = int(work_size)
+        lut = build_uv_remap(fuv_path, h=h, w=w, tex_size=int(tex_size))
+
+    scale = max(0.5, float(w) / 512.0)
+    hs2_work = hs2_rgb if hs2_rgb.shape[:2] == (h, w) else cv2.resize(hs2_rgb, (w, h), interpolation=cv2.INTER_LANCZOS4)
 
     use_photo_brows = (brow_opacity is not None and float(brow_opacity) > 0.15) or (not exclude_brows)
     t_in, sr_used, sr_arc = enhance_lowres_cpu(target_rgb)
@@ -616,7 +697,7 @@ def build_regional_face_overlay(
         t_vp = visual_audit.extract_visual_profile(t_in)
     except Exception:
         t_vp = None
-    warped, pr = warp_photo_to_render(_preprocess_target(t_in), hs2_rgb)
+    warped, pr = warp_photo_to_render(_preprocess_target(t_in), hs2_work)
     clean_warped = inpaint_hair_strands(warped, pr, include_brows=use_photo_brows)
 
     # Extra forehead/glabella bang-shadow lift strictly high above the eyebrows (zero brow halo)
@@ -629,18 +710,24 @@ def build_regional_face_overlay(
         sk_l = float(np.median(cw_lab[cm > 0, 0])) if np.count_nonzero(cm) else 185.0
         fh = np.zeros((h, w), dtype=np.float32)
         fh_poly = pr[[109, 10, 338, 297, 332, 336, 9, 107, 103]].copy()
-        fh_poly[5:8, 1] -= 14.0
+        fh_poly[5:8, 1] -= 14.0 * scale
         cv2.fillPoly(fh, [np.round(fh_poly).astype(np.int32)], 1.0)
         if use_photo_brows:
             for b_idx in ([70, 63, 105, 66, 107, 55, 65, 52, 53, 46], [300, 293, 334, 296, 336, 285, 295, 282, 283, 276]):
                 cv2.fillPoly(fh, [np.round(pr[b_idx]).astype(np.int32)], 0.0)
-        fh = cv2.GaussianBlur(fh, (19, 19), 6.0)
+        k_fh = max(9, int(round(19 * scale)) | 1)
+        fh = cv2.GaussianBlur(fh, (k_fh, k_fh), 6.0 * scale)
         bang_sh = np.maximum(0.0, sk_l - 10.0 - cw_lab[..., 0]) * fh
         cw_lab[..., 0] = np.clip(cw_lab[..., 0] + 0.35 * bang_sh, 0.0, 255.0)
         clean_warped = cv2.cvtColor(np.round(cw_lab).astype(np.uint8), cv2.COLOR_LAB2RGB)
 
-    base_mask = build_core_mask(clean_warped, pr, mask_style='core', include_brows=use_photo_brows)
-    eq_goal = match_skin_lab_global(clean_warped, hs2_rgb, pr, mode='over')
+    base_mask = build_core_mask(clean_warped, pr, mask_style='core', include_brows=use_photo_brows, keep_closed_lip_seam=True)
+    eq_goal = match_skin_lab_global(clean_warped, hs2_work, pr, mode='over', lip_decouple=lip_chroma_decouple)
+
+    eff_alpha, lip_zone, brow_zone = _build_regional_alpha(
+        h, w, pr, base_mask, skin_opacity=skin_opacity, eye_opacity=eye_opacity, lip_opacity=lip_opacity,
+        brow_opacity=brow_opacity, exclude_brows=exclude_brows, return_zones=True,
+    )
 
     feat_keep = np.zeros((h, w), dtype=np.float32)
     f_lists = [
@@ -656,29 +743,59 @@ def build_regional_face_overlay(
         ])
     for f_idx in f_lists:
         cv2.fillPoly(feat_keep, [np.round(pr[f_idx]).astype(np.int32)], 1.0)
-    feat_keep = cv2.GaussianBlur(cv2.dilate(feat_keep, np.ones((9, 9), np.uint8)), (17, 17), 5.0)
+    k_fkd = max(5, int(round(9 * scale)) | 1)
+    k_fkb = max(9, int(round(17 * scale)) | 1)
+    feat_keep = cv2.GaussianBlur(cv2.dilate(feat_keep, np.ones((k_fkd, k_fkd), np.uint8)), (k_fkb, k_fkb), 5.0 * scale)
 
     cheek_m = np.zeros((h, w), dtype=np.uint8)
     for c_idx in ([101, 50, 205, 187, 123, 116], [330, 280, 425, 411, 352, 345]):
         cv2.fillPoly(cheek_m, [np.round(pr[c_idx]).astype(np.int32)], 1)
     goal_lab = cv2.cvtColor(eq_goal, cv2.COLOR_RGB2LAB).astype(np.float32)
-    hs2_lab = cv2.cvtColor(hs2_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    hs2_lab = cv2.cvtColor(hs2_work, cv2.COLOR_RGB2LAB).astype(np.float32)
     g_med = np.median(goal_lab[cheek_m > 0], axis=0) if np.count_nonzero(cheek_m) >= 10 else np.array([190.0, 134.0, 142.0], np.float32)
     h_med = np.median(hs2_lab[cheek_m > 0], axis=0) if np.count_nonzero(cheek_m) >= 10 else np.array([190.0, 134.0, 142.0], np.float32)
 
     albedo_lab = goal_lab.copy()
-    flat_w = (1.0 - 0.72 * feat_keep)
-    albedo_lab[..., 0] = np.clip(goal_lab[..., 0] - 0.55 * flat_w * (cv2.GaussianBlur(goal_lab[..., 0], (0, 0), 22.0) - g_med[0]), 0.0, 255.0)
-    albedo_lab[..., 1] = np.clip(goal_lab[..., 1] - 0.65 * flat_w * (cv2.GaussianBlur(goal_lab[..., 1], (0, 0), 24.0) - h_med[1]), 0.0, 255.0)
-    albedo_lab[..., 2] = np.clip(goal_lab[..., 2] - 0.65 * flat_w * (cv2.GaussianBlur(goal_lab[..., 2], (0, 0), 24.0) - h_med[2]), 0.0, 255.0)
+    flat_w = 1.0 - 0.72 * feat_keep
+    if lip_chroma_decouple:
+        flat_w *= (1.0 - np.clip(lip_zone * 1.25, 0.0, 1.0))
+    if use_photo_brows:
+        flat_w *= (1.0 - np.clip(brow_zone * 1.25, 0.0, 1.0))
+
+    if preserve_micro_detail:
+        # Wide directional-only de-lighting preserving subtle cheek flush, eyelid crease, 卧蚕 cushion & skin nuance
+        sig_l = 42.0 * scale
+        sig_ab = 36.0 * scale
+        k_fl, k_fab = 0.38, 0.26
+    else:
+        sig_l = 22.0 * scale
+        sig_ab = 24.0 * scale
+        k_fl, k_fab = 0.55, 0.65
+
+    albedo_lab[..., 0] = np.clip(goal_lab[..., 0] - k_fl * flat_w * (cv2.GaussianBlur(goal_lab[..., 0], (0, 0), sig_l) - g_med[0]), 0.0, 255.0)
+    albedo_lab[..., 1] = np.clip(goal_lab[..., 1] - k_fab * flat_w * (cv2.GaussianBlur(goal_lab[..., 1], (0, 0), sig_ab) - h_med[1]), 0.0, 255.0)
+    albedo_lab[..., 2] = np.clip(goal_lab[..., 2] - k_fab * flat_w * (cv2.GaussianBlur(goal_lab[..., 2], (0, 0), sig_ab) - h_med[2]), 0.0, 255.0)
+
+    # Crisp subtle unsharp relief inside lips (and inside photo brows when active)
+    if preserve_micro_detail:
+        lip_lo = cv2.GaussianBlur(albedo_lab[..., 0], (0, 0), 1.6 * scale)
+        albedo_lab[..., 0] = np.clip(albedo_lab[..., 0] + 0.24 * lip_zone * (albedo_lab[..., 0] - lip_lo), 0.0, 255.0)
+    if use_photo_brows:
+        # Remove global +4 skin lift inside brow_zone and crisp up brow hairs
+        brow_lo = cv2.GaussianBlur(albedo_lab[..., 0], (0, 0), 1.5 * scale)
+        albedo_lab[..., 0] = np.clip(
+            albedo_lab[..., 0] - 4.0 * brow_zone + 0.30 * brow_zone * (albedo_lab[..., 0] - brow_lo),
+            0.0, 255.0,
+        )
 
     # Soft-knee highlight compression + gentle nose-bridge anti-glare (protect feature crests such as 卧蚕!)
     hi_ex = np.maximum(0.0, albedo_lab[..., 0] - (h_med[0] + 4.0))
-    albedo_lab[..., 0] = np.clip(albedo_lab[..., 0] - 0.48 * (1.0 - 0.55 * feat_keep) * hi_ex, 0.0, 255.0)
+    albedo_lab[..., 0] = np.clip(albedo_lab[..., 0] - 0.45 * (1.0 - 0.55 * feat_keep) * hi_ex, 0.0, 255.0)
     nose_m = np.zeros((h, w), dtype=np.float32)
-    cv2.polylines(nose_m, [np.round(pr[[168, 6, 197, 195, 5, 4, 1]]).astype(np.int32)], False, 1.0, thickness=12)
-    nose_m = cv2.GaussianBlur(nose_m, (19, 19), 5.5)
-    hs2_nose_ex = np.maximum(0.0, cv2.GaussianBlur(hs2_lab[..., 0], (0, 0), 7.0) - h_med[0])
+    cv2.polylines(nose_m, [np.round(pr[[168, 6, 197, 195, 5, 4, 1]]).astype(np.int32)], False, 1.0, thickness=max(4, int(round(12 * scale))))
+    k_nm = max(9, int(round(19 * scale)) | 1)
+    nose_m = cv2.GaussianBlur(nose_m, (k_nm, k_nm), 5.5 * scale)
+    hs2_nose_ex = np.maximum(0.0, cv2.GaussianBlur(hs2_lab[..., 0], (0, 0), 7.0 * scale) - h_med[0])
     albedo_lab[..., 0] = np.clip(albedo_lab[..., 0] - 0.40 * nose_m * hs2_nose_ex, 0.0, 255.0)
 
     # Tear-trough lift strictly below the 卧蚕 crease so natural photo cushion is preserved without overshoot
@@ -687,11 +804,12 @@ def build_regional_face_overlay(
     if shadow_lift > 0.01:
         ue_zone = np.zeros((h, w), dtype=np.float32)
         for s_pts in (
-            pr[[111, 117, 118, 119, 120, 121]] + np.array([0.0, 9.0], np.float32),
-            pr[[340, 346, 347, 348, 349, 350]] + np.array([0.0, 9.0], np.float32),
+            pr[[111, 117, 118, 119, 120, 121]] + np.array([0.0, 9.0 * scale], np.float32),
+            pr[[340, 346, 347, 348, 349, 350]] + np.array([0.0, 9.0 * scale], np.float32),
         ):
-            cv2.polylines(ue_zone, [np.round(s_pts).astype(np.int32)], False, 1.0, thickness=6)
-        ue_zone = cv2.GaussianBlur(ue_zone, (15, 15), 4.5) * (1.0 - 0.80 * aeg_str)
+            cv2.polylines(ue_zone, [np.round(s_pts).astype(np.int32)], False, 1.0, thickness=max(3, int(round(6 * scale))))
+        k_ue = max(7, int(round(15 * scale)) | 1)
+        ue_zone = cv2.GaussianBlur(ue_zone, (k_ue, k_ue), 4.5 * scale) * (1.0 - 0.80 * aeg_str)
 
         naso_zone = np.zeros((h, w), dtype=np.float32)
         for s_pts in (
@@ -700,25 +818,20 @@ def build_regional_face_overlay(
             pr[[61, 146, 91]],
             pr[[291, 375, 321]],
         ):
-            cv2.polylines(naso_zone, [np.round(s_pts).astype(np.int32)], False, 1.0, thickness=6)
-        naso_zone = cv2.GaussianBlur(naso_zone, (15, 15), 4.5)
+            cv2.polylines(naso_zone, [np.round(s_pts).astype(np.int32)], False, 1.0, thickness=max(3, int(round(6 * scale))))
+        naso_zone = cv2.GaussianBlur(naso_zone, (k_ue, k_ue), 4.5 * scale)
         sh_zone = np.clip(ue_zone + naso_zone, 0.0, 1.0)
         deficit = np.maximum(0.0, (h_med[0] - 4.0) - albedo_lab[..., 0])
         albedo_lab[..., 0] = np.clip(albedo_lab[..., 0] + float(shadow_lift) * 0.38 * sh_zone * deficit, 0.0, 255.0)
 
-    eff_alpha, lip_zone = _build_regional_alpha(
-        h, w, pr, base_mask, skin_opacity=skin_opacity, eye_opacity=eye_opacity, lip_opacity=lip_opacity,
-        brow_opacity=brow_opacity, exclude_brows=exclude_brows,
-    )
-
-    # Smooth lower-jaw alpha & chroma blend strictly near outer jaw rim matching bake_face_overlay_closed_loop clarity
+    # Smooth lower-jaw alpha & chroma blend strictly near outer jaw rim
     chin_x, chin_y = int(round(pr[152, 0])), int(round(pr[152, 1]))
-    ny0, ny1 = min(h - 4, chin_y + 20), min(h, chin_y + 42)
-    nx0, nx1 = max(0, chin_x - 22), min(w, chin_x + 23)
+    ny0, ny1 = min(h - int(4 * scale), chin_y + int(round(20 * scale))), min(h, chin_y + int(round(42 * scale)))
+    nx0, nx1 = max(0, chin_x - int(round(22 * scale))), min(w, chin_x + int(round(23 * scale)))
     neck_med = np.median(hs2_lab[ny0:ny1, nx0:nx1].reshape(-1, 3), axis=0) if (ny1 > ny0 and nx1 > nx0) else h_med
     yy_grid = np.arange(h, dtype=np.float32)[:, None]
-    y_lip_bot = float(pr[17, 1]) + 8.0
-    jaw_t = np.clip((yy_grid - y_lip_bot) / max(24.0, float(pr[152, 1]) - y_lip_bot), 0.0, 1.0)
+    y_lip_bot = float(pr[17, 1]) + 8.0 * scale
+    jaw_t = np.clip((yy_grid - y_lip_bot) / max(24.0 * scale, float(pr[152, 1]) - y_lip_bot), 0.0, 1.0)
     jaw_keep = 1.0 - 0.22 * (jaw_t ** 2.2) * (1.0 - feat_keep)
     eff_alpha = np.clip(eff_alpha * jaw_keep, 0.0, 1.0)
 
@@ -729,40 +842,46 @@ def build_regional_face_overlay(
         albedo_lab[..., ch] = albedo_lab[..., ch] * (1.0 - edge_blend) + border_lab[ch] * edge_blend
 
     goal_matte_u8 = cv2.cvtColor(np.round(np.clip(albedo_lab, 0.0, 255.0)).astype(np.uint8), cv2.COLOR_LAB2RGB)
-    goal_512 = (1.0 - eff_alpha[..., None]) * hs2_rgb.astype(np.float32) + eff_alpha[..., None] * goal_matte_u8.astype(np.float32)
-    goal_lab_512 = cv2.cvtColor(np.round(np.clip(goal_512, 0, 255)).astype(np.uint8), cv2.COLOR_RGB2LAB).astype(np.float32)
+    goal_work = (1.0 - eff_alpha[..., None]) * hs2_work.astype(np.float32) + eff_alpha[..., None] * goal_matte_u8.astype(np.float32)
+    goal_lab_work = cv2.cvtColor(np.round(np.clip(goal_work, 0, 255)).astype(np.uint8), cv2.COLOR_RGB2LAB).astype(np.float32)
 
     roi_eval = eff_alpha > 0.28
-    if np.count_nonzero(roi_eval) < 50:
+    if np.count_nonzero(roi_eval) < int(50 * scale * scale):
         roi_eval = eff_alpha > 0.12
     skin_roi = (cheek_m > 0) & (eff_alpha > 0.35)
-    if np.count_nonzero(skin_roi) < 25:
+    if np.count_nonzero(skin_roi) < int(25 * scale * scale):
         skin_roi = roi_eval
+    lip_eval = lip_zone > 0.45
+    brow_eval = brow_zone > 0.35
     spatial_fb = (base_mask > 0.25).astype(np.float32)
 
-    # Precompute target-driven inverse shading & redness neutralization masks (trough below 卧蚕 + lower-lid margin)
+    # Precompute target-driven inverse shading & redness neutralization masks (trough below 卧蚕 + lower-lid margin + nose alar wings)
+    k_sh15 = max(7, int(round(15 * scale)) | 1)
+    k_sh13 = max(7, int(round(13 * scale)) | 1)
     ue_comp_m = np.zeros((h, w), dtype=np.float32)
     for s_pts in (
-        pr[[111, 117, 118, 119, 120, 121]] + np.array([0.0, 9.0], np.float32),
-        pr[[340, 346, 347, 348, 349, 350]] + np.array([0.0, 9.0], np.float32),
+        pr[[111, 117, 118, 119, 120, 121]] + np.array([0.0, 9.0 * scale], np.float32),
+        pr[[340, 346, 347, 348, 349, 350]] + np.array([0.0, 9.0 * scale], np.float32),
     ):
-        cv2.polylines(ue_comp_m, [np.round(s_pts).astype(np.int32)], False, 1.0, thickness=6)
-    ue_comp_m = cv2.GaussianBlur(ue_comp_m, (15, 15), 4.5) * (1.0 - 0.55 * aeg_str)
+        cv2.polylines(ue_comp_m, [np.round(s_pts).astype(np.int32)], False, 1.0, thickness=max(3, int(round(6 * scale))))
+    ue_comp_m = cv2.GaussianBlur(ue_comp_m, (k_sh15, k_sh15), 4.5 * scale) * (1.0 - 0.55 * aeg_str)
 
     ue_margin_m = np.zeros((h, w), dtype=np.float32)
     for s_pts in (
-        pr[[144, 145, 153, 154, 118, 119]] + np.array([0.0, 4.0], np.float32),
-        pr[[373, 374, 380, 381, 347, 348]] + np.array([0.0, 4.0], np.float32),
+        pr[[144, 145, 153, 154, 118, 119]] + np.array([0.0, 4.0 * scale], np.float32),
+        pr[[373, 374, 380, 381, 347, 348]] + np.array([0.0, 4.0 * scale], np.float32),
     ):
-        cv2.polylines(ue_margin_m, [np.round(s_pts).astype(np.int32)], False, 1.0, thickness=5)
-    ue_margin_m = cv2.GaussianBlur(ue_margin_m, (13, 13), 3.8)
+        cv2.polylines(ue_margin_m, [np.round(s_pts).astype(np.int32)], False, 1.0, thickness=max(3, int(round(5 * scale))))
+    ue_margin_m = cv2.GaussianBlur(ue_margin_m, (k_sh13, k_sh13), 3.8 * scale)
 
     nose_side_m = np.zeros((h, w), dtype=np.float32)
-    ipd_pr = max(20.0, float(np.linalg.norm(pr[473] - pr[468])))
+    ipd_pr = max(20.0 * scale, float(np.linalg.norm(pr[473] - pr[468])))
     for sgn in (-1.0, 1.0):
         ns_pts = pr[[6, 197, 195, 5]] + np.array([sgn * 0.14 * ipd_pr, 0.0], np.float32)
-        cv2.polylines(nose_side_m, [np.round(ns_pts).astype(np.int32)], False, 1.0, thickness=6)
-    nose_side_m = cv2.GaussianBlur(nose_side_m, (15, 15), 4.5)
+        cv2.polylines(nose_side_m, [np.round(ns_pts).astype(np.int32)], False, 1.0, thickness=max(3, int(round(6 * scale))))
+    for nw_idx in ([48, 49, 102, 129, 209], [278, 279, 331, 358, 429]):
+        cv2.polylines(nose_side_m, [np.round(pr[nw_idx]).astype(np.int32)], False, 0.85, thickness=max(3, int(round(6 * scale))))
+    nose_side_m = cv2.GaussianBlur(nose_side_m, (k_sh15, k_sh15), 4.5 * scale)
 
     src_lab = albedo_lab.copy()
     rmse_hist = []
@@ -774,57 +893,72 @@ def build_regional_face_overlay(
         rgba_uv = rasterize_with_lut(src_u8, eff_alpha, lut)
         Image.fromarray(rgba_uv, 'RGBA').save(out_png)
         r_path = render_with_overlay_fn(out_png, 'over')
-        R_k = cv2.cvtColor(cv2.imread(str(r_path)), cv2.COLOR_BGR2RGB).astype(np.float32)
-        rmse = float(np.sqrt(np.mean((goal_512 - R_k)[roi_eval] ** 2)))
+        R_raw = cv2.cvtColor(cv2.imread(str(r_path)), cv2.COLOR_BGR2RGB)
+        R_k = (R_raw if R_raw.shape[:2] == (h, w) else cv2.resize(R_raw, (w, h), interpolation=cv2.INTER_LANCZOS4)).astype(np.float32)
+        rmse = float(np.sqrt(np.mean((goal_work - R_k)[roi_eval] ** 2)))
         rmse_hist.append(round(rmse, 3))
         if rmse < best_rmse:
             best_rmse = rmse
             best_rgba = rgba_uv
-        if rmse < 4.2:
+        if rmse < 4.0:
             break
 
         R_lab = cv2.cvtColor(np.round(R_k).astype(np.uint8), cv2.COLOR_RGB2LAB).astype(np.float32)
-        err_lab = goal_lab_512 - R_lab
+        err_lab = goal_lab_work - R_lab
         l_ratio = float(np.clip(
-            np.median(goal_lab_512[skin_roi, 0]) / max(float(np.median(R_lab[skin_roi, 0])), 20.0),
+            np.median(goal_lab_work[skin_roi, 0]) / max(float(np.median(R_lab[skin_roi, 0])), 20.0),
             0.72, 1.32,
         ))
         l_mult = 0.70 * l_ratio + 0.30
         d_glob = np.median(err_lab[skin_roi], axis=0)
         da_glob = float(np.clip(0.65 * d_glob[1], -10.0, 10.0))
         db_glob = float(np.clip(0.65 * d_glob[2], -10.0, 10.0))
-        dL_sp = np.clip(0.30 * cv2.GaussianBlur(err_lab[..., 0], (0, 0), 14.0), -6.0, 6.0) * spatial_fb * (1.0 - 0.75 * feat_keep)
+        dL_sp = np.clip(0.30 * cv2.GaussianBlur(err_lab[..., 0], (0, 0), 14.0 * scale), -6.0, 6.0) * spatial_fb * (1.0 - 0.75 * feat_keep)
 
         # Render-aware adaptive inverse shading & redness lift for excess 3D under-eye / nose-wall shadow over target
         dL_inv = 0.0
         da_inv = 0.0
         if t_vp is not None:
             try:
-                r_vp = visual_audit.extract_visual_profile(np.round(np.clip(R_k, 0.0, 255.0)).astype(np.uint8))
+                R_512 = R_raw if R_raw.shape[:2] == (512, 512) else cv2.resize(R_raw, (512, 512), interpolation=cv2.INTER_AREA)
+                r_vp = visual_audit.extract_visual_profile(np.round(np.clip(R_512, 0.0, 255.0)).astype(np.uint8))
                 ex_ue = max(0.0, float(r_vp['undereye_luma_gap']) - float(t_vp['undereye_luma_gap']) - 0.8)
                 ex_nb = max(0.0, float(r_vp['nose_bridge_contrast']) - float(t_vp['nose_bridge_contrast']) - 1.5)
                 ex_ue_a = max(0.0, float(r_vp.get('undereye_a_gap', 0.0)) - float(t_vp.get('undereye_a_gap', 0.0)) - 1.0)
-                dL_inv = min(10.0, ex_ue * 1.15) * ue_comp_m + min(8.0, ex_nb * 0.85) * nose_side_m
-                da_inv = min(8.0, ex_ue_a * 0.65) * ue_margin_m
+                dL_inv = min(10.0, ex_ue * 1.15) * ue_comp_m + min(8.5, ex_nb * 0.90) * nose_side_m
+                da_inv = min(9.0, ex_ue_a * 0.85) * ue_margin_m
             except Exception:
                 dL_inv = 0.0
                 da_inv = 0.0
 
-        src_lab[..., 0] = np.clip(src_lab[..., 0] * l_mult + dL_sp + dL_inv, 8.0, 245.0)
-        src_lab[..., 1] = np.clip(src_lab[..., 1] + da_glob * (0.4 + 0.6 * eff_alpha) - da_inv, 90.0, 175.0)
-        src_lab[..., 2] = np.clip(src_lab[..., 2] + db_glob * (0.4 + 0.6 * eff_alpha), 95.0, 185.0)
+        # Localized closed-loop feedback for lips and photo brows
+        dL_loc, da_loc, db_loc = 0.0, 0.0, 0.0
+        if regional_feedback:
+            if np.any(lip_eval):
+                d_lip = np.median(err_lab[lip_eval], axis=0) - d_glob
+                dL_loc = dL_loc + float(np.clip(0.45 * d_lip[0], -7.0, 7.0)) * lip_zone
+                da_loc = da_loc + float(np.clip(0.55 * d_lip[1], -8.0, 8.0)) * lip_zone
+                db_loc = db_loc + float(np.clip(0.45 * d_lip[2], -6.0, 6.0)) * lip_zone
+            if use_photo_brows and np.any(brow_eval):
+                d_brow = np.median(err_lab[brow_eval], axis=0) - d_glob
+                dL_loc = dL_loc + float(np.clip(0.50 * d_brow[0], -12.0, 10.0)) * brow_zone
+
+        src_lab[..., 0] = np.clip(src_lab[..., 0] * l_mult + dL_sp + dL_inv + dL_loc, 8.0, 245.0)
+        src_lab[..., 1] = np.clip(src_lab[..., 1] + da_glob * (0.4 + 0.6 * eff_alpha) - da_inv + da_loc, 90.0, 182.0)
+        src_lab[..., 2] = np.clip(src_lab[..., 2] + db_glob * (0.4 + 0.6 * eff_alpha) + db_loc, 95.0, 185.0)
     else:
         src_u8 = cv2.cvtColor(np.round(np.clip(src_lab, 0.0, 255.0)).astype(np.uint8), cv2.COLOR_LAB2RGB)
         rgba_final = rasterize_with_lut(src_u8, eff_alpha, lut)
         Image.fromarray(rgba_final, 'RGBA').save(out_png)
         r_final = render_with_overlay_fn(out_png, 'over')
-        R_f = cv2.cvtColor(cv2.imread(str(r_final)), cv2.COLOR_BGR2RGB).astype(np.float32)
-        rmse_f = float(np.sqrt(np.mean((goal_512 - R_f)[roi_eval] ** 2)))
+        Rf_raw = cv2.cvtColor(cv2.imread(str(r_final)), cv2.COLOR_BGR2RGB)
+        R_f = (Rf_raw if Rf_raw.shape[:2] == (h, w) else cv2.resize(Rf_raw, (w, h), interpolation=cv2.INTER_LANCZOS4)).astype(np.float32)
+        rmse_f = float(np.sqrt(np.mean((goal_work - R_f)[roi_eval] ** 2)))
         rmse_hist.append(round(rmse_f, 3))
         if best_rgba is not None and best_rmse < rmse_f:
             Image.fromarray(best_rgba, 'RGBA').save(out_png)
 
-    return out_png, dict(rmse_hist=rmse_hist, sr_used=sr_used, sr_arc=round(sr_arc, 4))
+    return out_png, dict(rmse_hist=rmse_hist, sr_used=sr_used, sr_arc=round(sr_arc, 4), tex_size=int(tex_size), work_size=int(w))
 
 
 def set_overlay(png_path_or_none, mode='under'):
