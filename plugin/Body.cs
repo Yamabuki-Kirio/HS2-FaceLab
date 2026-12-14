@@ -153,11 +153,41 @@ public sealed partial class FaceLab {
         return new Vector3(root.x + (float)(r * Math.Sin(theta)), yMid, root.z + (float)(r * Math.Cos(theta)));
     }
 
+    static bool TryFirstBone(Dictionary<string, Vector3> b, out Vector3 pos, params string[] names) {
+        for (int i = 0; i < names.Length; i++) {
+            if (b.TryGetValue(names[i], out pos)) return true;
+        }
+        pos = Vector3.zero;
+        return false;
+    }
+
+    static bool TryBonePairAvgY(Dictionary<string, Vector3> b, out float avgY, string leftName, string rightName) {
+        Vector3 l, r;
+        if (b.TryGetValue(leftName, out l) && b.TryGetValue(rightName, out r)) {
+            avgY = 0.5f * (l.y + r.y);
+            return true;
+        }
+        avgY = 0f;
+        return false;
+    }
+
+    static float PairDistCm(Dictionary<string, Vector3> b, string lA, string rA, string lB, string rB) {
+        Vector3 aL, aR;
+        Vector3 bL = Vector3.zero, bR = Vector3.zero;
+        bool okL = b.TryGetValue(lA, out aL) && b.TryGetValue(lB, out bL);
+        bool okR = b.TryGetValue(rA, out aR) && b.TryGetValue(rB, out bR);
+        if (okL && okR) return 0.5f * (DistCm(aL, bL) + DistCm(aR, bR));
+        if (okL) return DistCm(aL, bL);
+        if (okR) return DistCm(aR, bR);
+        return -1f;
+    }
+
     string BodyMeasure(ChaControl c) {
         var b = CollectBonePositions(c);
         float rootY = c.objRoot ? c.objRoot.transform.position.y : 0f;
         Vector3 headTop;
-        float heightCm = b.TryGetValue("N_Head_top", out headTop) ? (headTop.y - rootY) * CmPerUnit : -1f;
+        bool hasHeadTop = b.TryGetValue("N_Head_top", out headTop);
+        float heightCm = hasHeadTop ? (headTop.y - rootY) * CmPerUnit : -1f;
 
         float waistCm = -1f;
         Vector3 wL, wR, wF, wB;
@@ -185,10 +215,62 @@ public sealed partial class FaceLab {
             bustCm = DistCm(nR, sR) + DistCm(sR, backR) + DistCm(backR, backL) + DistCm(backL, sL) + DistCm(sL, nL) + DistCm(nL, nR);
         }
 
+        // 3D skeletal metrics (immune to clothes and hair)
+        Vector3 chinTip, neckBone, headBone;
+        bool hasChin = TryFirstBone(b, out chinTip, "cf_J_ChinTip_s", "cf_J_ChinLow", "cf_J_Chin_rs");
+        float headHCm = (hasHeadTop && hasChin) ? Mathf.Max(0f, (headTop.y - chinTip.y) * CmPerUnit) : -1f;
+
+        float shMidY;
+        bool hasShMid = TryBonePairAvgY(b, out shMidY, "cf_J_ArmUp00_L", "cf_J_ArmUp00_R")
+            || TryBonePairAvgY(b, out shMidY, "cf_J_Shoulder_L", "cf_J_Shoulder_R");
+        float neckLenCm = (hasChin && hasShMid) ? Mathf.Max(0f, (chinTip.y - shMidY) * CmPerUnit) : -1f;
+        float neckBoneCm = (b.TryGetValue("cf_J_Neck", out neckBone) && b.TryGetValue("cf_J_Head", out headBone))
+            ? DistCm(neckBone, headBone) : -1f;
+
+        Vector3 shL, shR;
+        float shJointCm = -1f;
+        if (b.TryGetValue("cf_J_ArmUp00_L", out shL) && b.TryGetValue("cf_J_ArmUp00_R", out shR)) {
+            shJointCm = DistCm(shL, shR);
+        } else if (b.TryGetValue("cf_J_Shoulder_L", out shL) && b.TryGetValue("cf_J_Shoulder_R", out shR)) {
+            shJointCm = DistCm(shL, shR);
+        }
+
+        Vector3 hipL, hipR;
+        float hipJointCm = (b.TryGetValue("cf_J_LegUp00_L", out hipL) && b.TryGetValue("cf_J_LegUp00_R", out hipR))
+            ? DistCm(hipL, hipR) : -1f;
+        float hipMidY;
+        bool hasHipMid = TryBonePairAvgY(b, out hipMidY, "cf_J_LegUp00_L", "cf_J_LegUp00_R");
+        float torsoCm = (hasShMid && hasHipMid) ? Mathf.Max(0f, (shMidY - hipMidY) * CmPerUnit) : -1f;
+        float legCm = hasHipMid ? Mathf.Max(0f, (hipMidY - rootY) * CmPerUnit) : -1f;
+
+        float thighCm = PairDistCm(b, "cf_J_LegUp00_L", "cf_J_LegUp00_R", "cf_J_LegLow01_L", "cf_J_LegLow01_R");
+        float calfCm = PairDistCm(b, "cf_J_LegLow01_L", "cf_J_LegLow01_R", "cf_J_Foot01_L", "cf_J_Foot01_R");
+        if (calfCm < 0f) calfCm = PairDistCm(b, "cf_J_LegLow01_L", "cf_J_LegLow01_R", "cf_J_Toes01_L", "cf_J_Toes01_R");
+
+        float armUpCm = PairDistCm(b, "cf_J_ArmUp00_L", "cf_J_ArmUp00_R", "cf_J_ArmLow01_L", "cf_J_ArmLow01_R");
+        float armLowCm = PairDistCm(b, "cf_J_ArmLow01_L", "cf_J_ArmLow01_R", "cf_J_Hand_L", "cf_J_Hand_R");
+        float handCm = PairDistCm(b, "cf_J_Hand_L", "cf_J_Hand_R", "cf_J_Hand_Middle03_L", "cf_J_Hand_Middle03_R");
+        if (handCm < 0f) handCm = PairDistCm(b, "cf_J_Hand_L", "cf_J_Hand_R", "cf_J_Hand_Middle02_L", "cf_J_Hand_Middle02_R");
+        if (handCm < 0f) handCm = PairDistCm(b, "cf_J_Hand_L", "cf_J_Hand_R", "cf_J_Hand_s_L", "cf_J_Hand_s_R");
+
+        float headHRatio = (heightCm > 10f && headHCm > 0f) ? headHCm / heightCm : -1f;
+        float shRatio = (heightCm > 10f && shJointCm > 0f) ? shJointCm / heightCm : -1f;
+        float hipRatio = (heightCm > 10f && hipJointCm > 0f) ? hipJointCm / heightCm : -1f;
+        float neckToHead3d = (headHCm > 1f && neckLenCm >= 0f) ? neckLenCm / headHCm : -1f;
+        float upperLower3d = (legCm > 1f && torsoCm > 0f) ? torsoCm / legCm : -1f;
+        float thighCalf3d = (calfCm > 1f && thighCm > 0f) ? thighCm / calfCm : -1f;
+        float armRatio3d = (heightCm > 10f && armUpCm > 0f && armLowCm > 0f) ? (armUpCm + armLowCm) / heightCm : -1f;
+
         return string.Format(
             Inv,
-            "height_cm={0:F3} waist_cm={1:F3} hip_cm={2:F3} bust_cm={3:F3} root_y={4:F4} head_top_y={5:F4}",
-            heightCm, waistCm, hipCm, bustCm, rootY, b.TryGetValue("N_Head_top", out headTop) ? headTop.y : -1f
+            "height_cm={0:F3} waist_cm={1:F3} hip_cm={2:F3} bust_cm={3:F3} root_y={4:F4} head_top_y={5:F4} " +
+            "head_h_cm={6:F3} neck_len_cm={7:F3} neck_bone_cm={8:F3} sh_joint_cm={9:F3} hip_joint_cm={10:F3} " +
+            "torso_cm={11:F3} thigh_cm={12:F3} calf_cm={13:F3} leg_cm={14:F3} arm_up_cm={15:F3} arm_low_cm={16:F3} hand_cm={17:F3} " +
+            "head_h_ratio={18:F4} sh_ratio={19:F4} hip_ratio={20:F4} neck_to_head_3d={21:F4} upper_lower_3d={22:F4} thigh_calf_3d={23:F4} arm_ratio_3d={24:F4}",
+            heightCm, waistCm, hipCm, bustCm, rootY, hasHeadTop ? headTop.y : -1f,
+            headHCm, neckLenCm, neckBoneCm, shJointCm, hipJointCm,
+            torsoCm, thighCm, calfCm, legCm, armUpCm, armLowCm, handCm,
+            headHRatio, shRatio, hipRatio, neckToHead3d, upperLower3d, thighCalf3d, armRatio3d
         );
     }
 

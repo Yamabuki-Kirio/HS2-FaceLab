@@ -1,10 +1,14 @@
 """Serial transactions with the HS2 Maker plugin for body fitting."""
 import contextlib
+import re
 import time
 import uuid
 import numpy as np
 from tools.client import WORK, request
 from . import maker
+
+
+BODY_EXT_BONES = ('cf_J_Neck', 'cf_J_Hand_L', 'cf_J_Hand_R')
 
 
 def _parse(text, n, label):
@@ -32,6 +36,65 @@ def body_abmx(values=None):
     if values is not None and not np.allclose(x, values, atol=1e-6, rtol=0):
         raise ValueError('身材 ABMX 写入失败')
     return x
+
+
+def reset_body_ext_abmx():
+    for b in BODY_EXT_BONES:
+        request('bonemod', 'reset', b)
+
+
+def apply_body_ext_abmx(ext_dict=None):
+    reset_body_ext_abmx()
+    if not ext_dict:
+        return {}
+    norm = {}
+    if 'neck_len' in ext_dict or 'hand_scale' in ext_dict:
+        nl = float(np.clip(float(ext_dict.get('neck_len', 1.0)), 0.90, 1.08))
+        hs = float(np.clip(float(ext_dict.get('hand_scale', 1.0)), 0.88, 1.04))
+        if abs(nl - 1.0) > 1e-4:
+            norm['cf_J_Neck'] = dict(pos=[0.0, 0.0, 0.0], scl=[1.0, 1.0, 1.0], rot=[0.0, 0.0, 0.0], len=round(nl, 4))
+        if abs(hs - 1.0) > 1e-4:
+            for hb in ('cf_J_Hand_L', 'cf_J_Hand_R'):
+                norm[hb] = dict(pos=[0.0, 0.0, 0.0], scl=[round(hs, 4)] * 3, rot=[0.0, 0.0, 0.0], len=1.0)
+    else:
+        for b in BODY_EXT_BONES:
+            if b not in ext_dict:
+                continue
+            cfg = ext_dict[b]
+            if b == 'cf_J_Neck':
+                ln = float(np.clip(float(cfg.get('len', 1.0)), 0.90, 1.08))
+                norm[b] = dict(pos=[0.0, 0.0, 0.0], scl=[1.0, 1.0, 1.0], rot=[0.0, 0.0, 0.0], len=round(ln, 4))
+            else:
+                sc = cfg.get('scl', [1.0, 1.0, 1.0])
+                s0 = float(np.clip(float(sc[0] if isinstance(sc, (list, tuple, np.ndarray)) else sc), 0.88, 1.04))
+                norm[b] = dict(pos=[0.0, 0.0, 0.0], scl=[round(s0, 4)] * 3, rot=[0.0, 0.0, 0.0], len=1.0)
+    for b, cfg in norm.items():
+        pos = cfg['pos']
+        scl = cfg['scl']
+        rot = cfg['rot']
+        request(
+            'bonemod', 'set', b,
+            f'{pos[0]:.4f},{pos[1]:.4f},{pos[2]:.4f}',
+            f'{scl[0]:.4f},{scl[1]:.4f},{scl[2]:.4f}',
+            f'{rot[0]:.2f},{rot[1]:.2f},{rot[2]:.2f}',
+            f'{cfg["len"]:.4f}',
+        )
+    return norm
+
+
+def read_body_ext_abmx():
+    out = {}
+    for b in BODY_EXT_BONES:
+        txt = request('bonemod', 'get', b).strip()
+        if txt == 'none':
+            continue
+        m_s = re.search(r'scl=\(([^)]+)\)', txt)
+        m_l = re.search(r'len=([^\s|]+)', txt)
+        scl = [float(v) for v in m_s.group(1).split(',')] if m_s else [1.0, 1.0, 1.0]
+        ln = float(m_l.group(1)) if m_l else 1.0
+        if abs(ln - 1.0) > 1e-4 or any(abs(sv - 1.0) > 1e-4 for sv in scl):
+            out[b] = dict(pos=[0.0, 0.0, 0.0], scl=scl, rot=[0.0, 0.0, 0.0], len=ln)
+    return out
 
 
 def body_clothes(hide=True):

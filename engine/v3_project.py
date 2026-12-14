@@ -99,7 +99,8 @@ def _active_seed(proj):
     brow_u = (proj.folder / src['brow_under']['file']) if src.get('brow_under') else None
     hs = list(src.get('headscale') or [1.0, 1.0, 1.0])
     ov = src.get('overlay')
-    return cid, x, z, ab30, ap, eye_u, brow_u, hs, ov
+    h_ab = src.get('hair_abmx') or {}
+    return cid, x, z, ab30, ap, eye_u, brow_u, hs, ov, h_ab
 
 
 def _copy_asset(src_path, folder, prefix):
@@ -121,9 +122,10 @@ def _ensure_abmx_init(ab30):
     return face_v2.read_face_abmx()
 
 
-def _sync_appear_session(proj, cid, x, z, ab30, ap, eye_u=None, brow_u=None, hs=None, ov=None):
+def _sync_appear_session(proj, cid, x, z, ab30, ap, eye_u=None, brow_u=None, hs=None, ov=None, hair_abmx=None):
     request('faceoverlay', 'clearall')
     request('headscale', 'reset')
+    hair_head.reset_hair_abmx(request_fn=request)
     if ap:
         ap_eff = dict(ap)
         ap_eff['eyebrowLayout'] = [float(v) for v in z[:4]]
@@ -136,6 +138,8 @@ def _sync_appear_session(proj, cid, x, z, ab30, ap, eye_u=None, brow_u=None, hs=
         face_v2.apply_face_abmx(ab30)
     if hs and hs != [1.0, 1.0, 1.0]:
         request('headscale', f'{hs[0]:.4f},{hs[1]:.4f},{hs[2]:.4f}')
+    if hair_abmx and (not ap or int(ap.get('hairFrontId', 0)) != 0):
+        hair_head.apply_hair_abmx(hair_abmx, request_fn=request)
     if eye_u:
         face_overlay.set_overlay(Path(eye_u), mode='eyeunder')
     if brow_u:
@@ -169,7 +173,7 @@ def _append_round(proj, parent, ids, seed, focus_name, t0, peak):
 def run_eyes_stage(proj, freeze_bones=True):
     from .project import digest, memory, uid
     t0 = time.monotonic()
-    parent, x, z, ab30, ap, _, brow_u, hs, ov = _active_seed(proj)
+    parent, x, z, ab30, ap, _, brow_u, hs, ov, h_ab = _active_seed(proj)
     target_rgb = image(proj.folder / 'target.png')
     stage_dir = proj.folder / 'v3_eyes_tmp'
     stage_dir.mkdir(exist_ok=True)
@@ -179,7 +183,7 @@ def run_eyes_stage(proj, freeze_bones=True):
     with maker.session(proj.iris_template(proj.iris(parent))):
         ab_use = _ensure_abmx_init(ab30)
         ap_use = ap if ap else appearance.read_appear()
-        _sync_appear_session(proj, parent, x, z, ab_use, ap_use, eye_u=None, brow_u=brow_u, hs=hs, ov=None)
+        _sync_appear_session(proj, parent, x, z, ab_use, ap_use, eye_u=None, brow_u=brow_u, hs=hs, ov=None, hair_abmx=h_ab)
         ap_use, _exp_diag = appearance.calibrate_skin_exposure(
             target_rgb,
             ap_use,
@@ -223,9 +227,11 @@ def run_eyes_stage(proj, freeze_bones=True):
                 eye_under=eu_rec,
                 brow_under=_copy_asset(brow_u, proj.folder, 'brow_u') if brow_u else None,
                 headscale=hs,
+                hair_abmx=h_ab if h_ab else None,
             )
             ids.append(cid)
             peak.append(memory() or 0)
+        hair_head.reset_hair_abmx(request_fn=request)
         request('faceoverlay', 'clearall')
         request('headscale', 'reset')
 
@@ -239,7 +245,7 @@ def run_hair_stage(proj):
     if not HAIR_DB_PATH.exists():
         raise FileNotFoundError(f'请先构建本地发型库: {HAIR_DB_PATH}')
     t0 = time.monotonic()
-    parent, x, z, ab30, ap, eye_u, brow_u, _, ov = _active_seed(proj)
+    parent, x, z, ab30, ap, eye_u, brow_u, _, ov, _ = _active_seed(proj)
     target_rgb = image(proj.folder / 'target.png')
     stage_dir = proj.folder / 'v3_hair_tmp'
     stage_dir.mkdir(exist_ok=True)
@@ -248,7 +254,7 @@ def run_hair_stage(proj):
     with maker.session(proj.iris_template(proj.iris(parent))):
         ab_use = _ensure_abmx_init(ab30)
         ap_use = ap if ap else appearance.read_appear()
-        _sync_appear_session(proj, parent, x, z, ab_use, ap_use, eye_u=eye_u, brow_u=brow_u, hs=[1.0, 1.0, 1.0], ov=ov)
+        _sync_appear_session(proj, parent, x, z, ab_use, ap_use, eye_u=eye_u, brow_u=brow_u, hs=[1.0, 1.0, 1.0], ov=ov, hair_abmx=None)
         proj.report('V3 发型头型 · 正在检索本机发型库与头包脸比例')
         best_s, best_ab, best_ap, best_hs, info = hair_head.optimize_head_hair_live(
             target_rgb,
@@ -266,14 +272,15 @@ def run_hair_stage(proj):
         ids, peak = [], []
         eu_rec = _copy_asset(eye_u, proj.folder, 'eye_u') if eye_u else None
         bu_rec = _copy_asset(brow_u, proj.folder, 'brow_u') if brow_u else None
-        # Ensure index 0 uses best hair + refined headscale/framing!
-        cands = [dict(tag='头型发型首选', ap=best_ap, hs=best_hs)]
+        best_hair_abmx = info.get('hair_abmx') or {}
+        # Ensure index 0 uses best hair + refined headscale/framing + hairline ABMX!
+        cands = [dict(tag='头型发型首选', ap=best_ap, hs=best_hs, hab=best_hair_abmx)]
         for ent in grid:
             if len(cands) >= 9:
                 break
             if (ent['hairBackId'], ent['hairFrontId'], ent['hairSideId']) == (best_ap['hairBackId'], best_ap['hairFrontId'], best_ap['hairSideId']) and len(cands) == 1:
                 continue
-            cands.append(dict(tag=f"B{ent['hairBackId']} F{ent['hairFrontId']} S{ent['hairSideId']}", ap=ent['ap'], hs=ent.get('headscale', best_hs)))
+            cands.append(dict(tag=f"B{ent['hairBackId']} F{ent['hairFrontId']} S{ent['hairSideId']}", ap=ent['ap'], hs=ent.get('headscale', best_hs), hab={}))
 
         for k, ent in enumerate(cands[:9]):
             proj.check()
@@ -289,21 +296,23 @@ def run_hair_stage(proj):
                 eye_under=eu_rec,
                 brow_under=bu_rec,
                 headscale=ent['hs'],
+                hair_abmx=ent['hab'],
             )
             ids.append(cid)
             peak.append(memory() or 0)
+        hair_head.reset_hair_abmx(list(best_hair_abmx.keys()), request_fn=request)
         request('faceoverlay', 'clearall')
         request('headscale', 'reset')
 
     _append_round(proj, parent, ids, seed, '头型与发型', t0, peak)
-    record_checkpoint(proj, 'hair', ids[0], proj.data['cursor'], meta={'headscale': best_hs, 'changes': info.get('changes', [])})
+    record_checkpoint(proj, 'hair', ids[0], proj.data['cursor'], meta={'headscale': best_hs, 'hair_abmx': best_hair_abmx, 'changes': info.get('changes', [])})
     return ids[0], info
 
 
 def run_brows_stage(proj):
     from .project import memory, uid
     t0 = time.monotonic()
-    parent, x, z, ab30, ap, eye_u, _, hs, ov = _active_seed(proj)
+    parent, x, z, ab30, ap, eye_u, _, hs, ov, h_ab = _active_seed(proj)
     target_rgb = image(proj.folder / 'target.png')
     stage_dir = proj.folder / 'v3_brow_tmp'
     stage_dir.mkdir(exist_ok=True)
@@ -312,7 +321,7 @@ def run_brows_stage(proj):
     with maker.session(proj.iris_template(proj.iris(parent))):
         ab_use = _ensure_abmx_init(ab30)
         ap_use = ap if ap else appearance.read_appear()
-        _sync_appear_session(proj, parent, x, z, ab_use, dict(ap_use, hairFrontId=0, hairSideId=0), eye_u=eye_u, brow_u=None, hs=hs, ov=ov)
+        _sync_appear_session(proj, parent, x, z, ab_use, dict(ap_use, hairFrontId=0, hairSideId=0), eye_u=eye_u, brow_u=None, hs=hs, ov=ov, hair_abmx=None)
         proj.report('V3 眉毛专调 · 正在解耦眉形并优选写实眉型')
         best_ap_open, best_z, best_brow_p, info = brow_studio.optimize_eyebrows_live(
             target_rgb, dict(ap_use, hairFrontId=0, hairSideId=0), z, ab_use, x,
@@ -342,9 +351,10 @@ def run_brows_stage(proj):
         ids, peak = [], []
         for lbl, ap_v, z_v, bu_v in variants:
             proj.check()
-            cid = proj.capture(x, [parent], seed, lbl, z_v, abmx30=ab_use, appear=ap_v, overlay=ov, eye_under=eu_rec, brow_under=bu_v, headscale=hs)
+            cid = proj.capture(x, [parent], seed, lbl, z_v, abmx30=ab_use, appear=ap_v, overlay=ov, eye_under=eu_rec, brow_under=bu_v, headscale=hs, hair_abmx=h_ab if h_ab else None)
             ids.append(cid)
             peak.append(memory() or 0)
+        hair_head.reset_hair_abmx(request_fn=request)
         request('faceoverlay', 'clearall')
         request('headscale', 'reset')
 
@@ -375,14 +385,14 @@ def run_proportion_guard_fix(proj):
     """Targeted single-axis guard fix ONLY if 3-thirds / 5-eyes proportion_guard_ok is False."""
     from . import visual_audit
     from .project import memory, uid
-    parent, x, z, ab30, ap, eye_u, brow_u, hs, ov = _active_seed(proj)
+    parent, x, z, ab30, ap, eye_u, brow_u, hs, ov, h_ab = _active_seed(proj)
     target_rgb = image(proj.folder / 'target.png')
     t_vp = visual_audit.extract_visual_profile(target_rgb)
 
     with maker.session(proj.iris_template(proj.iris(parent))):
         ab_use = _ensure_abmx_init(ab30)
         ap_use = ap if ap else appearance.read_appear()
-        _sync_appear_session(proj, parent, x, z, ab_use, ap_use, eye_u=eye_u, brow_u=brow_u, hs=hs, ov=ov)
+        _sync_appear_session(proj, parent, x, z, ab_use, ap_use, eye_u=eye_u, brow_u=brow_u, hs=hs, ov=ov, hair_abmx=h_ab)
         p_base = maker.render(f'v3p_pg_base_{uid()}', x, 0.18)
         c_vp = visual_audit.extract_visual_profile(image(p_base))
         cmp0 = visual_audit.compare_visual_profiles(t_vp, c_vp)
@@ -439,6 +449,7 @@ def run_proportion_guard_fix(proj):
                 break
 
         if not changes:
+            hair_head.reset_hair_abmx(request_fn=request)
             request('faceoverlay', 'clearall')
             request('headscale', 'reset')
             return parent, dict(skipped=True, guard_ok=best_cmp['proportion_guard_ok'])
@@ -449,8 +460,10 @@ def run_proportion_guard_fix(proj):
         cid = proj.capture(
             best_x, [parent], seed, '比例护栏校正', z,
             abmx30=ab_use, appear=ap_use, overlay=ov, eye_under=eu_rec, brow_under=bu_rec, headscale=hs,
+            hair_abmx=h_ab if h_ab else None,
         )
         peak = [memory() or 0]
+        hair_head.reset_hair_abmx(request_fn=request)
         request('faceoverlay', 'clearall')
         request('headscale', 'reset')
 
@@ -469,7 +482,7 @@ def run_overlay_stage(proj, weights=None):
     st['weights'] = w
     save_v3_state(proj.folder, st)
 
-    parent, x, z, ab30, ap, eye_u, brow_u, hs, _ = _active_seed(proj)
+    parent, x, z, ab30, ap, eye_u, brow_u, hs, _, h_ab = _active_seed(proj)
     target_rgb = image(proj.folder / 'target.png')
     hair_prof = hair_head.extract_head_hair_profile(target_rgb)
     seed = uuid.uuid4().int >> 96
@@ -493,8 +506,8 @@ def run_overlay_stage(proj, weights=None):
         hair_keys = {'hairBackId', 'hairFrontId', 'hairSideId', 'hairColor', 'hairSmoothness', 'hairMetallic', 'hairSpecular',
                      'hairFrontPos', 'hairFrontRot', 'hairFrontSpread', 'hairSidePos', 'hairSideRot'}
         ap_open = {**ap_use, 'hairFrontId': 0, 'hairSideId': 0}
-        # Always bake FaceUv at headscale=reset so st.lossyScale never double-scales UV coordinates
-        _sync_appear_session(proj, parent, x, z, ab_use, ap_open, eye_u=eye_u, brow_u=brow_u, hs=None, ov=None)
+        # Always bake FaceUv at headscale=reset & clean hair_abmx so st.lossyScale never double-scales UV coordinates
+        _sync_appear_session(proj, parent, x, z, ab_use, ap_open, eye_u=eye_u, brow_u=brow_u, hs=None, ov=None, hair_abmx=None)
         open_shot = maker.render('v3p_ov_base_' + uid(), x, 0.25)
         open_rgb = image(open_shot)
         request('faceuv', open_shot.stem, 0, 0.5, 0, 19, 9)
@@ -528,7 +541,7 @@ def run_overlay_stage(proj, weights=None):
         est_gloss = _estimate_lip_gloss(target_rgb)
         ids, peak = [], []
         face_overlay.set_overlay(None, mode='over')
-        c0 = proj.capture(x, [parent], seed, '0% 无贴图', z, abmx30=ab_use, appear=ap_use, overlay=None, eye_under=eu_rec, brow_under=bu_rec, headscale=hs)
+        c0 = proj.capture(x, [parent], seed, '0% 无贴图', z, abmx30=ab_use, appear=ap_use, overlay=None, eye_under=eu_rec, brow_under=bu_rec, headscale=hs, hair_abmx=h_ab if h_ab else None)
         sc0 = v3_scoring.decomposed_scores(target_rgb, image(proj.folder / f'{c0}.png'), hair_prof)
         proj.item(c0)['v3Scores'] = sc0
         ids.append(c0)
@@ -548,7 +561,7 @@ def run_overlay_stage(proj, weights=None):
                 bc = list(ap_ov['eyebrowColor'])
                 bc[3] = round(float(max(0.25, bc[3] * 0.48)), 3)
                 ap_ov['eyebrowColor'] = bc
-            cid = proj.capture(x, [parent], seed, lbl, z, abmx30=ab_use, appear=ap_ov, overlay=ov_rec, eye_under=eu_rec, brow_under=bu_rec, headscale=hs)
+            cid = proj.capture(x, [parent], seed, lbl, z, abmx30=ab_use, appear=ap_ov, overlay=ov_rec, eye_under=eu_rec, brow_under=bu_rec, headscale=hs, hair_abmx=h_ab if h_ab else None)
             sc = v3_scoring.decomposed_scores(target_rgb, image(proj.folder / f'{cid}.png'), hair_prof)
             ok, why = v3_scoring.guardrail_accept(sc0, sc, freeze_bones=True)
             proj.item(cid)['v3Scores'] = sc
@@ -558,6 +571,7 @@ def run_overlay_stage(proj, weights=None):
                 best_ov_cid = cid
             ids.append(cid)
             peak.append(memory() or 0)
+        hair_head.reset_hair_abmx(request_fn=request)
         request('faceoverlay', 'clearall')
         request('headscale', 'reset')
 
@@ -573,14 +587,14 @@ def run_soft_tissue_stage(proj):
     from . import visual_audit
     from .project import memory, uid
     t0 = time.monotonic()
-    parent, x, z, ab30, ap, eye_u, brow_u, hs, ov = _active_seed(proj)
+    parent, x, z, ab30, ap, eye_u, brow_u, hs, ov, h_ab = _active_seed(proj)
     target_rgb = image(proj.folder / 'target.png')
     seed = uuid.uuid4().int >> 96
 
     with maker.session(proj.iris_template(proj.iris(parent))):
         ab_use = _ensure_abmx_init(ab30)
         ap_use = ap if ap else appearance.read_appear()
-        _sync_appear_session(proj, parent, x, z, ab_use, ap_use, eye_u=eye_u, brow_u=brow_u, hs=hs, ov=ov)
+        _sync_appear_session(proj, parent, x, z, ab_use, ap_use, eye_u=eye_u, brow_u=brow_u, hs=hs, ov=ov, hair_abmx=h_ab)
         proj.report('V3 软组织轮廓 · 正在按原照曲率双向精修下巴与面颊')
         best_s, best_ab, info = visual_audit.refine_soft_tissue_live(
             target_rgb,
@@ -592,6 +606,7 @@ def run_soft_tissue_stage(proj):
             headscale=hs,
         )
         if info.get('skipped') or not info.get('changes'):
+            hair_head.reset_hair_abmx(request_fn=request)
             request('faceoverlay', 'clearall')
             request('headscale', 'reset')
             record_checkpoint(proj, 'soft_tissue', parent, proj.data['cursor'], meta={'skipped': True})
@@ -610,8 +625,10 @@ def run_soft_tissue_stage(proj):
             eye_under=eu_rec,
             brow_under=bu_rec,
             headscale=hs,
+            hair_abmx=h_ab if h_ab else None,
         )
         peak = [memory() or 0]
+        hair_head.reset_hair_abmx(request_fn=request)
         request('faceoverlay', 'clearall')
         request('headscale', 'reset')
 
@@ -704,12 +721,13 @@ def capture_angles(proj, cid):
     brow_u = (proj.folder / src['brow_under']['file']) if src.get('brow_under') else None
     hs = src.get('headscale')
     ov = src.get('overlay')
+    h_ab = src.get('hair_abmx') or {}
 
     ang_dir = proj.folder / f'angles_{cid}'
     ang_dir.mkdir(exist_ok=True)
     res = {}
     with maker.session(proj.iris_template(proj.iris(cid))):
-        _sync_appear_session(proj, cid, x, z, ab30, ap, eye_u=eye_u, brow_u=brow_u, hs=hs, ov=ov)
+        _sync_appear_session(proj, cid, x, z, ab30, ap, eye_u=eye_u, brow_u=brow_u, hs=hs, ov=ov, hair_abmx=h_ab)
         maker.apply(x)
         time.sleep(0.35)
         for idx, (lbl, yaw, pitch) in enumerate(ANGLES):
@@ -717,6 +735,7 @@ def capture_angles(proj, cid):
             dst = ang_dir / f'{idx}.png'
             shutil.copyfile(p, dst)
             res[lbl] = str(dst.relative_to(proj.folder))
+        hair_head.reset_hair_abmx(request_fn=request)
         request('faceoverlay', 'clearall')
         request('headscale', 'reset')
 
@@ -757,9 +776,13 @@ def merge_body(proj, cid, body_photo, height_cm, side_photo=None, abmx=False, ca
 
             b_cal, meas_cal, cal_diag = body_fit.calibrate_merged_proportions(
                 t_body_rgb, b_raw, a_raw, float(height_cm),
-                _rb, _rc, body_maker.solve_height,
+                _rb, _rc, body_maker.solve_height, use_abmx=True,
             )
         cand['body'] = b_cal.tolist()
+        if cal_diag.get('abmx'):
+            cand['abmx'] = list(cal_diag['abmx'])
+        if cal_diag.get('ext_abmx'):
+            cand['ext_abmx'] = dict(cal_diag['ext_abmx'])
         cand['measure'] = meas_cal
         bp.data['post_merge_cal'] = cal_diag
         bp.save()

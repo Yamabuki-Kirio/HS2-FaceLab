@@ -11,7 +11,7 @@ import numpy as np
 from PIL import Image
 from tools.cards import read, face, body, custom_parts, msgpack
 from tools.client import WORK, request
-from . import maker, body_maker, body_fit
+from . import maker, body_maker, body_fit, body_presets
 from .vision import image
 from .body_vision import analyze_front, analyze_side
 
@@ -174,9 +174,13 @@ class BodyProject:
             raise ValueError('工作副本已变化')
         return name
 
-    def _capture_candidate(self, b, abmx, parents, seed, label, capture_side=False, clothed=False):
+    def _capture_candidate(self, b, abmx, parents, seed, label, capture_side=False, clothed=False, ext_abmx=None):
         self.check()
         i = uid()
+        if ext_abmx:
+            body_maker.apply_body_ext_abmx(ext_abmx)
+        else:
+            body_maker.reset_body_ext_abmx()
         b_exact, meas = body_maker.solve_height(self.data['target_height'], b, abmx)
         p_front = body_maker.body_render(i, b_exact, abmx, yaw=0.0, delay=0.25)
         dest_front = self.folder / (i + '.png')
@@ -233,6 +237,8 @@ class BodyProject:
             features=feats,
             measure=meas,
         )
+        if ext_abmx:
+            self.data['candidates'][i]['ext_abmx'] = ext_abmx
         return i
 
     def advance(self, explore=False, locks=('头身比',), abmx=False, clothed=False):
@@ -292,12 +298,18 @@ class BodyProject:
                         return pf, ps
 
                     clothed_loose = bool(mf.get('clothed_loose', False))
+                    b_pre, a_pre, _, pre_meta = body_presets.select_body_preset(
+                        f_goal, mf, target_cm, b0, a0, locks=locks,
+                    )
                     best_b, best_a, best_meas, best_err, hist = body_fit.optimize_body(
                         b0, a0, target_cm, f_goal, w_f, prof, render_cb, body_maker.solve_height,
                         locks=locks, s_goal=s_goal, w_s=w_s, use_abmx=abmx, iterations=4,
-                        clothed_loose=clothed_loose,
+                        clothed_loose=clothed_loose, b_warm=b_pre, a_warm=(a_pre if abmx else a0),
                     )
-                    self.data.update(fit=hist, best_error=best_err, calibrated=prof is not None, clothed_loose=clothed_loose)
+                    self.data.update(
+                        fit=hist, best_error=best_err, calibrated=prof is not None,
+                        clothed_loose=clothed_loose, preset_candidate=pre_meta,
+                    )
                 leader = None
             else:
                 leader = selected[0] if selected and not explore else prev['best']
@@ -404,6 +416,7 @@ class BodyProject:
         c = self.item(cid)
         b_target = np.array(c['body'], dtype=np.float32)
         a_target = np.array(c['abmx'], dtype=np.float32)
+        ext_target = c.get('ext_abmx') or {}
         target_cm = float(self.data['target_height'])
         name = 'body_' + uid()
 
@@ -418,6 +431,10 @@ class BodyProject:
             body_maker.body_clothes(True)
             time.sleep(0.25)
 
+            if ext_target:
+                body_maker.apply_body_ext_abmx(ext_target)
+            else:
+                body_maker.reset_body_ext_abmx()
             b_exact, meas_save = body_maker.solve_height(target_cm, b_target, a_target)
             bare_shot = body_maker.body_render(name + '_bare', b_exact, a_target, yaw=0.0, delay=0.30)
 
@@ -443,6 +460,7 @@ class BodyProject:
 
             # Reload template, then reload saved card & verify full restoration
             self.report('正在重新加载人物卡核对身材与头部')
+            body_maker.reset_body_ext_abmx()
             maker.load(self.template())
             face_rel = maker.load(name)
             extra_rel = maker.extras()
@@ -457,6 +475,10 @@ class BodyProject:
                 raise ValueError('重载后身材滑块变化')
             if not np.allclose(abmx_rel, a_target, atol=1e-5, rtol=0):
                 raise ValueError('重载后身材 ABMX 变化')
+            if ext_target:
+                ext_rel = body_maker.read_body_ext_abmx()
+                if not ext_rel:
+                    raise ValueError('重载后扩展骨骼 ABMX 未保留')
 
             body_maker.body_clothes(True)
             time.sleep(0.35)

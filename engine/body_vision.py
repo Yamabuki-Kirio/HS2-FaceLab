@@ -356,6 +356,33 @@ def analyze_front(rgb):
     up_arm_w = arm_pair(((11, 13), (12, 14)), 0.58)
     forearm_w = arm_pair(((13, 15), (14, 16)), 0.45)
 
+    def _seg_len(a, b):
+        if min(vis[a], vis[b]) < 0.45:
+            return 0.0
+        return float(np.linalg.norm(pts_r[b] - pts_r[a]))
+
+    tc_vals = []
+    for h_i, k_i, a_i in ((23, 25, 27), (24, 26, 28)):
+        lt = _seg_len(h_i, k_i)
+        lc = _seg_len(k_i, a_i)
+        if lt > 8.0 and lc > 8.0:
+            tc_vals.append(lt / lc)
+    thigh_to_calf_ratio = round(float(np.mean(tc_vals)), 4) if tc_vals else 0.0
+
+    arm_tot_vals, up_fore_vals = [], []
+    for s_i, e_i, w_i in ((11, 13, 15), (12, 14, 16)):
+        lu = _seg_len(s_i, e_i)
+        lf = _seg_len(e_i, w_i)
+        if lu > 6.0 and lf > 6.0:
+            arm_tot_vals.append((lu + lf) / S)
+            up_fore_vals.append(lu / lf)
+    arm_to_height_ratio = round(float(np.mean(arm_tot_vals)), 4) if arm_tot_vals else 0.0
+    up_to_forearm_ratio = round(float(np.mean(up_fore_vals)), 4) if up_fore_vals else 0.0
+
+    sh_bone_ratio = round(float(sh_dist / S), 4)
+    hip_bone_ratio = round(float(hip_dist / S), 4)
+    sh_to_hip_bone = round(float(sh_dist / max(hip_dist, 1.0)), 4)
+
     leg_torso = (ankle_y - hip_mid[1]) / S if ankles_ok else 0.0
     head_body = (sh_mid[1] - head_top_y) / S
 
@@ -397,6 +424,12 @@ def analyze_front(rgb):
         face_to_shoulder=round(face_w / max(sh_out_w, 1.0), 4),
         upper_lower_ratio=round(torso_len / max(ankle_y - hip_mid[1], 1.0), 4) if ankles_ok else 0.0,
         shoulder_slope_deg=shoulder_slope_deg,
+        sh_bone_ratio=sh_bone_ratio,
+        hip_bone_ratio=hip_bone_ratio,
+        sh_to_hip_bone=sh_to_hip_bone,
+        thigh_to_calf_ratio=thigh_to_calf_ratio,
+        arm_to_height_ratio=arm_to_height_ratio,
+        up_to_forearm_ratio=up_to_forearm_ratio,
     )
 
     # Loose garment detection via skin coverage on central torso vs shoulder/hip/thigh overhang
@@ -413,6 +446,29 @@ def analyze_front(rgb):
     loose_top = bool(torso_skin_frac < 0.22 and (sh_overhang > 1.26 or waist_boxiness > 0.88))
     loose_bottom = bool(torso_skin_frac < 0.22 and (hip_overhang > 2.22 or (thigh_up_w > 0 and calf_w > 0 and thigh_up_w / calf_w > 2.10)))
     clothed_loose = bool(loose_top or loose_bottom)
+
+    skeletal_proportions = dict(
+        true_head_height_ratio=proportions['true_head_height_ratio'],
+        face_to_sh_bone=proportions['face_to_sh_bone'],
+        sh_bone_ratio=sh_bone_ratio,
+        hip_bone_ratio=hip_bone_ratio,
+        sh_to_hip_bone=sh_to_hip_bone,
+        neck_to_head_ratio=proportions['neck_to_head_ratio'],
+        upper_lower_ratio=proportions['upper_lower_ratio'],
+        thigh_to_calf_ratio=thigh_to_calf_ratio,
+        arm_to_height_ratio=arm_to_height_ratio,
+        up_to_forearm_ratio=up_to_forearm_ratio,
+    )
+    clothed_proportions = dict(
+        visual_head_to_shoulder=proportions['visual_head_to_shoulder'],
+        visual_head_to_sh_bone=proportions['visual_head_to_sh_bone'],
+        face_to_shoulder=proportions['face_to_shoulder'],
+        shoulder_slope_deg=shoulder_slope_deg,
+        sh_overhang=round(float(sh_overhang), 4),
+        clothed_loose=clothed_loose,
+        loose_top=loose_top,
+        loose_bottom=loose_bottom,
+    )
 
     feat = np.array([
         sh_dist / S,
@@ -495,6 +551,8 @@ def analyze_front(rgb):
         loose_bottom=loose_bottom,
         torso_skin_frac=round(torso_skin_frac, 3),
         proportions=proportions,
+        skeletal_proportions=skeletal_proportions,
+        clothed_proportions=clothed_proportions,
     )
     return feat, weights, meta, overlay
 

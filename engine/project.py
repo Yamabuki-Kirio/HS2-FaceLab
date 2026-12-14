@@ -78,7 +78,7 @@ class Project:
         if not dst.exists():shutil.copyfile(p,dst)
         if digest(dst)!=self.data['template']:raise ValueError('工作副本已变化')
         return name
-    def capture(self,x,parents,seed,label,z,abmx30=None,appear=None,overlay=None,eye_under=None,brow_under=None,headscale=None):
+    def capture(self,x,parents,seed,label,z,abmx30=None,appear=None,overlay=None,eye_under=None,brow_under=None,headscale=None,hair_abmx=None):
         self.check()
         i=uid()
         z_arr=np.asarray(z,dtype=np.float32)
@@ -101,6 +101,12 @@ class Project:
                 set_appear(appear)
         if headscale is not None:
             maker.request('headscale',f'{headscale[0]:.4f},{headscale[1]:.4f},{headscale[2]:.4f}')
+        if hair_abmx is not None:
+            from .hair_head import apply_hair_abmx, reset_hair_abmx
+            if hair_abmx:
+                apply_hair_abmx(hair_abmx,request_fn=maker.request)
+            else:
+                reset_hair_abmx(request_fn=maker.request)
         if overlay is not None or eye_under is not None or brow_under is not None:
             from .face_overlay import set_overlay
             maker.request('faceoverlay','clearall')
@@ -147,6 +153,7 @@ class Project:
         if eye_under is not None:rec['eye_under']=eye_under
         if brow_under is not None:rec['brow_under']=brow_under
         if headscale is not None:rec['headscale']=list(headscale)
+        if hair_abmx:rec['hair_abmx']=hair_abmx
         self.data['candidates'][i]=rec
         if parents and 'iris' in self.item(parents[0]):self.item(i)['iris']=self.item(parents[0])['iris']
         return i
@@ -389,6 +396,7 @@ class Project:
             eu=c_item.get('eye_under')
             bu=c_item.get('brow_under')
             hs=c_item.get('headscale')
+            h_ab=c_item.get('hair_abmx')
             from .face_overlay import set_overlay
             if eu is not None or bu is not None or hs is not None:
                 maker.request('faceoverlay','clearall')
@@ -396,9 +404,9 @@ class Project:
                 set_overlay(None,'under');set_overlay(None,'over')
             if hs is not None:
                 maker.request('headscale',f'{hs[0]:.4f},{hs[1]:.4f},{hs[2]:.4f}')
-            if eu is not None:set_overlay(self.folder/eu['file'],mode='eyeunder')
-            if bu is not None:set_overlay(self.folder/bu['file'],mode='eyebrow')
-            if ov is not None:set_overlay(self.folder/ov['file'],mode=ov['mode'])
+            if h_ab is not None:
+                from .hair_head import apply_hair_abmx, read_hair_abmx, reset_hair_abmx
+                apply_hair_abmx(h_ab,request_fn=maker.request)
             self.check()
             shot=maker.render(name+'_preview',x,.6)
             maker.request('save',name,shot.stem)
@@ -410,6 +418,8 @@ class Project:
                 from .periocular import iris_state
                 if not np.allclose(iris_state(card),self.iris(i),atol=1e-5):raise ValueError('虹膜参数与预览不匹配')
             self.report('正在重新加载并检查正脸')
+            if h_ab is not None:
+                reset_hair_abmx(list(h_ab.keys()),request_fn=maker.request)
             if eu is not None or bu is not None or hs is not None:
                 maker.request('faceoverlay','clearall')
                 maker.request('headscale','reset')
@@ -420,6 +430,16 @@ class Project:
             if hs is not None:
                 hs_rel=[float(v) for v in maker.request('headscale').split(',')]
                 if not np.allclose(hs_rel,hs,atol=1e-3,rtol=0):raise ValueError('重载后头型比例变化')
+            if h_ab is not None:
+                hab_rel=read_hair_abmx(list(h_ab.keys()),request_fn=maker.request)
+                for hb_k,hb_v in h_ab.items():
+                    rv=hab_rel.get(hb_k,{})
+                    if not (
+                        np.allclose(rv.get('pos',[0,0,0]),hb_v.get('pos',[0,0,0]),atol=1e-3,rtol=0)
+                        and np.allclose(rv.get('scl',[1,1,1]),hb_v.get('scl',[1,1,1]),atol=1e-3,rtol=0)
+                        and np.allclose(rv.get('rot',[0,0,0]),hb_v.get('rot',[0,0,0]),atol=5e-2,rtol=0)
+                    ):
+                        raise ValueError('重载后发际线骨骼 ABMX 变化: '+hb_k)
             if not np.allclose(loaded,x,atol=1e-6,rtol=0):raise ValueError('重载后参数变化')
             if ab30 is not None:
                 if z_arr is not None and not np.allclose(maker.extras()[:5],z_arr[:5],rtol=0,atol=1e-5):raise ValueError('重载后眉毛位置发生变化')
@@ -434,6 +454,8 @@ class Project:
             check=maker.capture(name+'_reload')
             region=lambda p:image(p)[115:415,115:397].astype(float)
             err=float(np.abs(region(source)-region(check)).mean())
+            if h_ab is not None:
+                reset_hair_abmx(list(h_ab.keys()),request_fn=maker.request)
             if eu is not None or bu is not None or hs is not None:
                 maker.request('faceoverlay','clearall')
                 maker.request('headscale','reset')

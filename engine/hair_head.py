@@ -1,10 +1,13 @@
 """V3 Stage B2: Head Proportion (headscale), Hair Segmentation, Local DB Ranking & Live Hair Framing."""
 import json
+import re
 import time
+import uuid
 from pathlib import Path
 import cv2
 import numpy as np
 from PIL import Image
+from tools.client import WORK, request
 from . import identity, appearance, face_overlay
 from .vision import detectors, image
 
@@ -848,6 +851,31 @@ def optimize_head_hair_live(
             best_obj, best_ds, best_ap = o, ds, cand
             changes.append(f'hairCol*{mult:.2f}')
 
+    # 4. Adaptive bidirectional ABMX hairline refinement (height + lateral parting + crown seam guard)
+    from . import maker
+    appearance.set_appear(best_ap)
+    time.sleep(0.45)
+    apply_abmx_fn(best_ab)
+    if eye_under_path is not None:
+        face_overlay.set_overlay(eye_under_path, mode='eyeunder')
+    request_fn('headscale', f'{best_headscale[0]:.4f},{best_headscale[1]:.4f},{best_headscale[2]:.4f}')
+    maker.apply(best_s)
+    time.sleep(0.18)
+
+    def _render_abmx_ang(tag, yaw=0.0, pitch=0.0):
+        return maker.capture_angle(f'v3hl_{uuid.uuid4().hex[:8]}_{tag}', yaw=yaw, pitch=pitch)
+
+    best_hair_abmx, hl_abmx_diag = refine_hairline_abmx_live(
+        target_rgb,
+        best_s,
+        best_ap,
+        _render_abmx_ang,
+        request_fn=request_fn,
+        out_dir=out_dir,
+    )
+    if best_hair_abmx:
+        changes.append(f'hairAbmx={len(best_hair_abmx)}')
+
     return best_s, best_ab, best_ap, best_headscale, dict(
         profile={k: v for k, v in prof.items() if k not in ('warped_rgb', 'hair_mask', 'silhouette_32')},
         init_obj=float(init_obj),
@@ -859,4 +887,496 @@ def optimize_head_hair_live(
         changes=changes,
         ranked={k: [(round(s, 3), i, n) for s, i, n in v] for k, v in ranked.items()},
         grid_count=len(top9),
+        hair_abmx=best_hair_abmx,
+        hairline_abmx_diag=hl_abmx_diag,
+    )
+
+
+DEFAULT_HAIR_ABMX_BONES = (
+    'c_J_hairF_top',
+    'c_J_hair_FL_s_01',
+    'c_J_hair_FR_s_01',
+    'c_J_hairB_top',
+)
+
+_HAIR_PART_RE = re.compile(r'(?:^|_)([FR]?)(L|R)(?=_|$|[a-z0-9])')
+
+
+def _norm_hair_lr_key(name):
+    for pat_l, pat_r, rep in (
+        ('_FL', '_FR', '_F?'),
+        ('_FR', '_FL', '_F?'),
+        ('hairFCL', 'hairFCR', 'hairFC?'),
+        ('hairFL', 'hairFR', 'hairF?'),
+        ('_L_', '_R_', '_?_'),
+    ):
+        if pat_l in name:
+            return name.replace(pat_l, rep), 'L'
+        if pat_r in name:
+            return name.replace(pat_r, rep), 'R'
+    if name.endswith('_L'):
+        return name[:-2] + '_?', 'L'
+    if name.endswith('_R'):
+        return name[:-2] + '_?', 'R'
+    return name, None
+
+
+def parse_hairtree_text(text):
+    """Parse hairtree.txt into front_root, back_root, and symmetric L/R parting bundle bones."""
+    section = None
+    roots = {'back': None, 'front': None, 'side': None}
+    abmx_bones = {'back': set(), 'front': set(), 'side': set()}
+    bones = {'back': {}, 'front': {}, 'side': {}}
+    tree_stack = []
+
+    for raw in (text or '').splitlines():
+        line = raw.strip()
+        if line.startswith('=== objHair[0]'):
+            section = 'back'
+            tree_stack = []
+            continue
+        if line.startswith('=== objHair[1]'):
+            section = 'front'
+            tree_stack = []
+            continue
+        if line.startswith('=== objHair[2]'):
+            section = 'side'
+            tree_stack = []
+            continue
+        if section is None:
+            continue
+
+        if line.startswith('- ') and '| abmx=' in line:
+            indent = len(raw) - len(raw.lstrip(' '))
+            bname = line[2:].split('|', 1)[0].strip()
+            while tree_stack and tree_stack[-1][0] >= indent:
+                tree_stack.pop()
+            parent_name = tree_stack[-1][1] if tree_stack else 'root'
+            tree_stack.append((indent, bname))
+            if '| abmx=Y' in line:
+                abmx_bones[section].add(bname)
+                if bname not in bones[section]:
+                    bones[section][bname] = dict(name=bname, parent=parent_name, verts=0)
+            continue
+
+        m_smr = re.search(r'rootBone=([^\s]+)', line)
+        if m_smr:
+            rb = m_smr.group(1)
+            if rb != 'null' and roots[section] is None:
+                roots[section] = rb
+            continue
+
+        m_bone = re.match(r'^bone\[\d+\]:\s*([^\s]+)\s*\(parent=([^\)]+)\)(?:.*?verts=(\d+))?', line)
+        if m_bone:
+            bname, bpar, vtxt = m_bone.group(1), m_bone.group(2), m_bone.group(3)
+            verts = int(vtxt) if vtxt else 0
+            cur = bones[section].get(bname)
+            if cur is None:
+                bones[section][bname] = dict(name=bname, parent=bpar, verts=verts)
+            else:
+                cur['verts'] = max(cur['verts'], verts)
+                if cur.get('parent', 'root') in ('root', 'null'):
+                    cur['parent'] = bpar
+
+    front_root = roots['front']
+    back_root = roots['back']
+    fb = bones['front']
+
+    # Accumulate descendant vertex counts so bundle root bones (e.g. c_J_hair_FL_s_01) inherit subtree verts
+    sub_verts = {k: int(v['verts']) for k, v in fb.items()}
+    for _ in range(8):
+        changed = False
+        for k, v in fb.items():
+            par = v['parent']
+            if par in sub_verts and par != k:
+                nv = max(sub_verts[par], sub_verts[k])
+                if nv > sub_verts[par]:
+                    sub_verts[par] = nv
+                    changed = True
+        if not changed:
+            break
+
+    def _pick_pair(cand_names, require_joint=True):
+        grouped = {}
+        for bname in cand_names:
+            if require_joint and not bname.startswith('c_J_'):
+                continue
+            key, side = _norm_hair_lr_key(bname)
+            if side in ('L', 'R') and key != bname:
+                grouped.setdefault(key, {})[side] = bname
+        best_pair = (None, None)
+        best_score = -1
+        for _, pair in grouped.items():
+            if 'L' in pair and 'R' in pair:
+                lb, rb = pair['L'], pair['R']
+                sv = sub_verts.get(lb, 0) + sub_verts.get(rb, 0)
+                if sv <= 0 and '_s_' not in lb:
+                    continue
+                sc = sv
+                if lb in abmx_bones['front'] and rb in abmx_bones['front']:
+                    sc += 5000
+                if '_s_' in lb or '_s_' in rb:
+                    sc += 4000
+                if sc > best_score:
+                    best_score = sc
+                    best_pair = (lb, rb)
+        return best_pair
+
+    left_part, right_part = (None, None)
+    if front_root is not None:
+        all_front = list(set(fb.keys()) | abmx_bones['front'])
+        s_cands = [k for k in all_front if '_s_' in k]
+        # Prefer c_J_*_s_* primary parting bundle roots (moves whole strand cleanly without tip kinks)
+        left_part, right_part = _pick_pair(s_cands, require_joint=True)
+        if left_part is None:
+            direct_children = [k for k, v in fb.items() if v['parent'] == front_root]
+            left_part, right_part = _pick_pair(direct_children, require_joint=True)
+        if left_part is None:
+            left_part, right_part = _pick_pair(all_front, require_joint=True)
+        if left_part is None:
+            left_part, right_part = _pick_pair(all_front, require_joint=False)
+
+    return dict(
+        front_root=front_root,
+        back_root=back_root,
+        left_part_bone=left_part,
+        right_part_bone=right_part,
+        front_abmx_bones=sorted(abmx_bones['front']),
+        back_abmx_bones=sorted(abmx_bones['back']),
+    )
+
+
+def inspect_hair_bones(request_fn=request):
+    request_fn('hairtree')
+    txt_p = WORK / 'hairtree.txt'
+    if not txt_p.exists():
+        return dict(front_root=None, back_root=None, left_part_bone=None, right_part_bone=None, front_abmx_bones=[], back_abmx_bones=[])
+    return parse_hairtree_text(txt_p.read_text(encoding='utf8'))
+
+
+def reset_hair_abmx(bones=None, request_fn=request):
+    targets = list(DEFAULT_HAIR_ABMX_BONES)
+    if bones:
+        for b in bones:
+            if b and b not in targets:
+                targets.append(b)
+    for b in targets:
+        request_fn('bonemod', 'reset', b)
+
+
+def apply_hair_abmx(hair_abmx, request_fn=request, reset_bones=None):
+    extra = list(reset_bones or ()) + list((hair_abmx or {}).keys())
+    reset_hair_abmx(extra, request_fn=request_fn)
+    if not hair_abmx:
+        return {}
+    for bname, cfg in hair_abmx.items():
+        pos = cfg.get('pos', (0.0, 0.0, 0.0))
+        scl = cfg.get('scl', (1.0, 1.0, 1.0))
+        rot = cfg.get('rot', (0.0, 0.0, 0.0))
+        ln = float(cfg.get('len', 1.0))
+        request_fn(
+            'bonemod', 'set', bname,
+            f'{float(pos[0]):.4f},{float(pos[1]):.4f},{float(pos[2]):.4f}',
+            f'{float(scl[0]):.4f},{float(scl[1]):.4f},{float(scl[2]):.4f}',
+            f'{float(rot[0]):.2f},{float(rot[1]):.2f},{float(rot[2]):.2f}',
+            f'{ln:.4f}',
+        )
+    return hair_abmx
+
+
+def read_hair_abmx(bones, request_fn=request):
+    out = {}
+    for bname in bones or ():
+        txt = request_fn('bonemod', 'get', bname).strip()
+        if txt == 'none':
+            out[bname] = dict(pos=[0.0, 0.0, 0.0], scl=[1.0, 1.0, 1.0], rot=[0.0, 0.0, 0.0], len=1.0)
+            continue
+        m_p = re.search(r'pos=\(([^)]+)\)', txt)
+        m_s = re.search(r'scl=\(([^)]+)\)', txt)
+        m_r = re.search(r'rot=\(([^)]+)\)', txt)
+        m_l = re.search(r'len=([^\s|]+)', txt)
+        out[bname] = dict(
+            pos=[float(v) for v in m_p.group(1).split(',')] if m_p else [0.0, 0.0, 0.0],
+            scl=[float(v) for v in m_s.group(1).split(',')] if m_s else [1.0, 1.0, 1.0],
+            rot=[float(v) for v in m_r.group(1).split(',')] if m_r else [0.0, 0.0, 0.0],
+            len=float(m_l.group(1)) if m_l else 1.0,
+        )
+    return out
+
+
+def measure_crown_artifacts(rgb_front, rgb_top):
+    """Detect scalp gap bleed-through plus horizontal shelf seam at the front/back top-down crown junction."""
+    p0 = rgb_front[35:82, 232:280].astype(np.float32)
+    pt = rgb_top[105:175, 224:288].astype(np.float32)
+    g0 = float(((p0[..., 0] > 140) & ((p0[..., 0] - p0[..., 2]) > 8)).mean())
+    gt = float(((pt[..., 0] > 140) & ((pt[..., 0] - pt[..., 2]) > 8)).mean())
+    crown_gap = round(max(g0, gt), 4)
+
+    top_f = rgb_top.astype(np.float32)
+    bg = np.median(top_f[:20, :20], axis=(0, 1))
+    fg = np.linalg.norm(top_f - bg[None, None, :], axis=2) > 15.0
+    luma = cv2.cvtColor(rgb_top, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    sob_y = np.abs(cv2.Sobel(luma, cv2.CV_32F, 0, 1, ksize=3)) / 4.0
+
+    y0, y1, x0, x1 = 85, 205, 165, 347
+    row_seams = []
+    row_meds = []
+    for yy in range(y0, y1 + 1):
+        rm = fg[yy, x0:x1]
+        if int(rm.sum()) >= 25:
+            row_seams.append(float(sob_y[yy, x0:x1][rm].mean()))
+            row_meds.append(float(np.median(luma[yy, x0:x1][rm])))
+    crown_seam = round(float(max(row_seams)), 3) if row_seams else 0.0
+    row_jump = round(float(np.max(np.abs(np.diff(row_meds)))), 3) if len(row_meds) >= 2 else 0.0
+    return dict(crown_gap=crown_gap, crown_seam=crown_seam, row_jump=row_jump)
+
+
+def _hair_eye_occ(rgb):
+    try:
+        warped, pts_w, valid_mask = align_to_hs2_frame(rgb, size=512)
+        lab = cv2.cvtColor(warped, cv2.COLOR_RGB2LAB).astype(np.float32)
+        skin_lab = _sample_cheek_lab(lab, pts_w, valid_mask)
+        oval_mask, brow_exclude, neck_box = _face_anatomy_masks(pts_w, h=512, w=512)
+        hm = _segment_hair_mask(warped, pts_w, valid_mask, lab=lab, skin_lab=skin_lab, oval_mask=oval_mask, brow_exclude=brow_exclude, neck_box=neck_box)
+        occ_vals = []
+        for lo_idx, hi_idx, iris_idx in ((33, 133, 468), (362, 263, 473)):
+            ey = float(pts_w[iris_idx, 1])
+            x0 = max(0, int(pts_w[lo_idx, 0] + (4 if lo_idx == 33 else 2)))
+            x1 = min(512, int(pts_w[hi_idx, 0] - (2 if lo_idx == 33 else 4)) + 1)
+            y0 = max(0, int(ey - 8))
+            y1 = min(512, int(ey + 9))
+            if x1 > x0 and y1 > y0:
+                occ_vals.append(float(hm[y0:y1, x0:x1].mean()))
+        return max(occ_vals) if occ_vals else 0.0
+    except ValueError:
+        return 0.0
+
+
+def refine_hairline_abmx_live(target_rgb, cur_sliders, cur_ap, render_angle_fn, request_fn=request, out_dir=None):
+    """Bidirectionally fit front-hair ABMX root height/parting with crown-seam and guard rollback."""
+    from . import visual_audit
+
+    if int(cur_ap.get('hairFrontId', 0)) == 0:
+        reset_hair_abmx(request_fn=request_fn)
+        return {}, dict(skipped=True, reason='no_front_hair')
+
+    tree = inspect_hair_bones(request_fn=request_fn)
+    front_root = tree.get('front_root')
+    back_root = tree.get('back_root')
+    left_part = tree.get('left_part_bone')
+    right_part = tree.get('right_part_bone')
+    if not front_root:
+        reset_hair_abmx(request_fn=request_fn)
+        return {}, dict(skipped=True, reason='no_front_root', tree=tree)
+
+    owned_bones = [b for b in (front_root, back_root, left_part, right_part) if b]
+    reset_hair_abmx(owned_bones, request_fn=request_fn)
+    time.sleep(0.28)
+
+    t_vp = visual_audit.extract_visual_profile(target_rgb)
+    emb_t = identity.dual_embedding(target_rgb)
+
+    def _fh_shape_sc(c_vp):
+        d = (
+            abs(float(c_vp.get('fh_w_055', 1.0)) - float(t_vp.get('fh_w_055', 1.0))) / 0.50
+            + abs(float(c_vp.get('fh_w_070', 1.0)) - float(t_vp.get('fh_w_070', 1.0))) / 0.50
+            + abs(float(c_vp.get('brow_tail_vis', 0.8)) - float(t_vp.get('brow_tail_vis', 0.8))) / 0.35
+        ) / 3.0
+        return max(0.0, 1.0 - min(1.0, float(d)))
+
+    def _eval_cfg(tag, cfg_dict):
+        apply_hair_abmx(cfg_dict, request_fn=request_fn, reset_bones=owned_bones)
+        time.sleep(0.28)
+        r0 = image(render_angle_fn(f'{tag}_r0', 0.0, 0.0))
+        rtop = image(render_angle_fn(f'{tag}_top', 0.0, -35.0))
+        c_vp = visual_audit.extract_visual_profile(r0)
+        cmp_c = visual_audit.compare_visual_profiles(t_vp, c_vp)
+        ens_c = float((identity.dual_similarity(identity.dual_embedding(r0), emb_t) or {'ensemble': 0.0})['ensemble'])
+        art_c = measure_crown_artifacts(r0, rtop)
+        eocc_c = _hair_eye_occ(r0)
+        hl_sc = float(cmp_c['scores']['hairline_score'])
+        fhs_sc = _fh_shape_sc(c_vp)
+        return dict(
+            tag=tag, cfg=cfg_dict, r0=r0, rtop=rtop, vp=c_vp, cmp=cmp_c,
+            ens=ens_c, art=art_c, eye_occ=eocc_c, hl=hl_sc, fh_shape=fhs_sc,
+        )
+
+    base = _eval_cfg('hl_base', {})
+    base_art = base['art']
+    base_hl = base['hl']
+    base_fhs = base['fh_shape']
+
+    du = float(base['vp']['visible_upper_third']) - float(t_vp['visible_upper_third'])
+    dw055 = float(t_vp['fh_w_055']) - float(base['vp']['fh_w_055'])
+    dw070 = float(t_vp['fh_w_070']) - float(base['vp']['fh_w_070'])
+    dbt = float(t_vp['brow_tail_vis']) - float(base['vp']['brow_tail_vis'])
+
+    if abs(du) < 0.05 and abs(dw055) < 0.10 and abs(dw070) < 0.10 and dbt < 0.10:
+        reset_hair_abmx(owned_bones, request_fn=request_fn)
+        return {}, dict(skipped=True, reason='already_aligned', du=round(du, 4), base_hl=base_hl)
+
+    def _valid(res):
+        if res['art']['crown_gap'] > base_art['crown_gap'] + 0.005:
+            return False, 'crown_gap'
+        if res['art']['crown_seam'] > base_art['crown_seam'] + 12.0:
+            return False, 'crown_seam'
+        if res['art']['row_jump'] > base_art['row_jump'] + 8.0:
+            return False, 'row_jump'
+        if base['cmp']['proportion_guard_ok'] and (not res['cmp']['proportion_guard_ok']):
+            return False, 'proportion_guard'
+        if res['ens'] < base['ens'] - 0.012:
+            return False, 'ens_drop'
+        if res['eye_occ'] > base['eye_occ'] + 0.045:
+            return False, 'eye_occ'
+        return True, 'ok'
+
+    def _obj(res):
+        seam_pen = 0.012 * max(0.0, float(res['art']['crown_seam']) - float(base_art['crown_seam']))
+        gap_pen = 2.0 * max(0.0, float(res['art']['crown_gap']) - float(base_art['crown_gap']))
+        return 0.68 * res['hl'] + 0.08 * res['fh_shape'] + 0.24 * res['ens'] - seam_pen - gap_pen
+
+    best = base
+    best_obj = _obj(base)
+    best_vert = base
+    best_vert_sc = base_hl + 0.20 * base['ens']
+    traces = [dict(tag='base', obj=round(best_obj, 4), hl=round(base_hl, 4), fh_shape=round(base_fhs, 4),
+                   vis_up=round(float(base['vp']['visible_upper_third']), 4), ens=round(base['ens'], 4), **base_art)]
+
+    # Phase A: Proportional bidirectional vertical hairline height + crown-seam blend
+    vert_specs = []
+    if du > 0.18:
+        vert_specs = [
+            (-0.08, 0.030, 0.99, 1.01, 0.0),
+            (-0.11, 0.040, 0.98, 1.02, 0.0),
+            (-0.13, 0.045, 0.97, 1.02, 0.0),
+        ]
+        if back_root and back_root != front_root:
+            vert_specs.extend([
+                (-0.11, 0.040, 0.98, 1.01, 0.30),
+                (-0.13, 0.045, 0.97, 1.02, 0.35),
+            ])
+    elif du > 0.05:
+        vert_specs = [
+            (-0.035, 0.015, 1.00, 1.00, 0.0),
+            (-0.060, 0.025, 0.99, 1.01, 0.0),
+            (-0.090, 0.035, 0.98, 1.02, 0.0),
+        ]
+    elif du < -0.05:
+        vert_specs = [
+            (0.05, -0.010, 1.01, 1.00, 0.0),
+            (0.09, -0.020, 1.02, 1.00, 0.0),
+            (0.13, -0.020, 1.03, 1.00, 0.0),
+        ]
+
+    for idx_v, (dy, dz, sy, sz, b_blend) in enumerate(vert_specs):
+        cfg = {
+            front_root: dict(pos=[0.0, round(dy, 4), round(dz, 4)], scl=[1.0, round(sy, 4), round(sz, 4)], rot=[0.0, 0.0, 0.0], len=1.0),
+        }
+        if b_blend > 0.0 and back_root and back_root != front_root:
+            cfg[back_root] = dict(
+                pos=[0.0, round(b_blend * dy, 4), round(b_blend * dz, 4)],
+                scl=[1.0, 1.0, 1.0], rot=[0.0, 0.0, 0.0], len=1.0,
+            )
+        res = _eval_cfg(f'hl_v{idx_v}', cfg)
+        ok, why = _valid(res)
+        sc = _obj(res)
+        traces.append(dict(tag=res['tag'], ok=ok, why=why, obj=round(sc, 4), hl=round(res['hl'], 4), fh_shape=round(res['fh_shape'], 4),
+                           vis_up=round(float(res['vp']['visible_upper_third']), 4), ens=round(res['ens'], 4), **res['art']))
+        if ok:
+            v_sc = res['hl'] + 0.20 * res['ens']
+            if v_sc > best_vert_sc + 0.004:
+                best_vert = res
+                best_vert_sc = v_sc
+            if sc > best_obj + 0.004:
+                best = res
+                best_obj = sc
+
+    # Phase B: Lateral parting shape & brow-tail exposure from best_vert (plus base if base needed widening too)
+    anchors = [best_vert]
+    if best_vert is not base and (abs(dw055) > 0.12 or abs(dw070) > 0.12):
+        anchors.append(base)
+
+    for anc_idx, anc in enumerate(anchors):
+        dw055_a = float(t_vp['fh_w_055']) - float(anc['vp']['fh_w_055'])
+        dw070_a = float(t_vp['fh_w_070']) - float(anc['vp']['fh_w_070'])
+        dbt_a = float(t_vp['brow_tail_vis']) - float(anc['vp']['brow_tail_vis'])
+        need_part = (dw055_a > 0.08) or (dw070_a > 0.08) or (dbt_a > 0.08) or (dw055_a < -0.10)
+        if not need_part:
+            continue
+
+        lat_candidates = []
+        base_cfg = {k: {ak: list(av) if isinstance(av, list) else av for ak, av in v.items()} for k, v in anc['cfg'].items()}
+        fr_cur = base_cfg.get(front_root, dict(pos=[0.0, 0.0, 0.0], scl=[1.0, 1.0, 1.0], rot=[0.0, 0.0, 0.0], len=1.0))
+
+        # 1. Root lateral width scaling (works even without L/R child bundle bones)
+        sx_list = (1.03, 1.06) if (dw055_a > 0.08 or dw070_a > 0.08) else (0.95, 0.97)
+        for sx in sx_list:
+            c_sx = {k: {ak: list(av) if isinstance(av, list) else av for ak, av in v.items()} for k, v in base_cfg.items()}
+            c_sx[front_root] = {**fr_cur, 'scl': [round(sx, 4), fr_cur['scl'][1], fr_cur['scl'][2]]}
+            lat_candidates.append((f'hl_a{anc_idx}_sx_{int(sx*100)}', c_sx))
+
+        # 2. Dual-sign pos / rotZ parting strand spreads
+        if left_part and right_part:
+            dy_lift = 0.008 if dbt_a > 0.08 else 0.0
+            dx_vals = (0.015, 0.030) if anc_idx == 0 else (0.020,)
+            rz_vals = (4.0, 8.0) if anc_idx == 0 else (5.0,)
+            for sgn in (1.0, -1.0):
+                s_lbl = 'p' if sgn > 0 else 'n'
+                for dx in dx_vals:
+                    c_pos = {k: {ak: list(av) if isinstance(av, list) else av for ak, av in v.items()} for k, v in base_cfg.items()}
+                    c_pos[left_part] = dict(pos=[round(sgn * dx, 4), dy_lift, 0.0], scl=[1.0, 1.0, 1.0], rot=[0.0, 0.0, 0.0], len=1.0)
+                    c_pos[right_part] = dict(pos=[round(-sgn * dx, 4), dy_lift, 0.0], scl=[1.0, 1.0, 1.0], rot=[0.0, 0.0, 0.0], len=1.0)
+                    lat_candidates.append((f'hl_a{anc_idx}_part_{s_lbl}_{int(dx*1000)}', c_pos))
+                for rz in rz_vals:
+                    c_rot = {k: {ak: list(av) if isinstance(av, list) else av for ak, av in v.items()} for k, v in base_cfg.items()}
+                    c_rot[left_part] = dict(pos=[0.0, dy_lift, 0.0], scl=[1.0, 1.0, 1.0], rot=[0.0, 0.0, round(sgn * rz, 2)], len=1.0)
+                    c_rot[right_part] = dict(pos=[0.0, dy_lift, 0.0], scl=[1.0, 1.0, 1.0], rot=[0.0, 0.0, round(-sgn * rz, 2)], len=1.0)
+                    lat_candidates.append((f'hl_a{anc_idx}_prot_{s_lbl}_{int(rz*10)}', c_rot))
+
+        for l_tag, cfg_l in lat_candidates:
+            res = _eval_cfg(l_tag, cfg_l)
+            ok, why = _valid(res)
+            sc = _obj(res)
+            traces.append(dict(tag=res['tag'], ok=ok, why=why, obj=round(sc, 4), hl=round(res['hl'], 4), fh_shape=round(res['fh_shape'], 4),
+                               vis_up=round(float(res['vp']['visible_upper_third']), 4), ens=round(res['ens'], 4), **res['art']))
+            if ok and sc > best_obj + 0.005:
+                best = res
+                best_obj = sc
+
+    # Final acceptance check + auto-rollback
+    accepted = bool(
+        best['cfg']
+        and (
+            (best['hl'] >= base_hl + 0.015)
+            or (best['fh_shape'] >= base_fhs + 0.030 and best['hl'] >= base_hl - 0.005)
+        )
+    )
+    if accepted:
+        apply_hair_abmx(best['cfg'], request_fn=request_fn, reset_bones=owned_bones)
+        time.sleep(0.25)
+        return best['cfg'], dict(
+            accepted=True,
+            du=round(du, 4),
+            base_hl=round(base_hl, 4),
+            best_hl=round(best['hl'], 4),
+            base_fh_shape=round(base_fhs, 4),
+            best_fh_shape=round(best['fh_shape'], 4),
+            base_vis_up=round(float(base['vp']['visible_upper_third']), 4),
+            best_vis_up=round(float(best['vp']['visible_upper_third']), 4),
+            base_art=base_art,
+            best_art=best['art'],
+            traces=traces,
+        )
+
+    reset_hair_abmx(owned_bones, request_fn=request_fn)
+    time.sleep(0.22)
+    return {}, dict(
+        accepted=False,
+        rolled_back=True,
+        du=round(du, 4),
+        base_hl=round(base_hl, 4),
+        best_hl=round(best['hl'], 4),
+        base_fh_shape=round(base_fhs, 4),
+        best_fh_shape=round(best['fh_shape'], 4),
+        traces=traces,
     )

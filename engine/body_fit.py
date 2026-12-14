@@ -213,7 +213,8 @@ def refine_step(b, abmx, f_cur, f_goal, w_f, prof, locks, s_cur=None, s_goal=Non
 
 
 def optimize_body(b_init, abmx_init, target_cm, f_goal, w_f, prof, render_fn, solve_height_fn,
-                  locks=('头身比',), s_goal=None, w_s=None, use_abmx=False, iterations=4, clothed_loose=False):
+                  locks=('头身比',), s_goal=None, w_s=None, use_abmx=False, iterations=4, clothed_loose=False,
+                  b_warm=None, a_warm=None):
     """Run closed-loop body optimization at exact target_cm."""
     b_init_use = np.asarray(b_init, dtype=np.float32)
     if clothed_loose:
@@ -229,7 +230,47 @@ def optimize_body(b_init, abmx_init, target_cm, f_goal, w_f, prof, render_fn, so
     best_err = float('inf')
     history = []
 
-    for step in range(iterations + 1):
+    def _measure_cand(tag, b_cand, a_cand):
+        pf, ps = render_fn(tag, b_cand, a_cand, s_goal is not None)
+        f_c, _, _, _ = analyze_front(image(pf))
+        s_c = None
+        if ps is not None and s_goal is not None:
+            try:
+                s_c, _, _, _ = analyze_side(image(ps))
+            except ValueError:
+                s_c = None
+        return body_loss(f_c, f_goal, w_f, s_c, s_goal, w_s), f_c, s_c
+
+    if b_warm is not None:
+        try:
+            err_0, f_0, s_0 = _measure_cand(-1, b_cur, a_cur)
+            best_err = err_0
+            history.append(dict(step=0, error=err_0, height_cm=meas['height_cm'],
+                                bust_cm=meas['bust_cm'], waist_cm=meas['waist_cm'], hip_cm=meas['hip_cm']))
+            b_wu = inherit_body(np.asarray(b_warm, dtype=np.float32), b_init_use, locks)
+            a_wu = np.asarray(a_warm if a_warm is not None else a_cur, dtype=np.float32).copy()
+            b_wx, meas_w = solve_height_fn(target_cm, b_wu, a_wu)
+            err_w, f_w, s_w = _measure_cand(-2, b_wx, a_wu)
+            if err_w < best_err - 1e-4:
+                best_err = err_w
+                best_b, best_a, best_meas = b_wx.copy(), a_wu.copy(), meas_w
+                b_cur, a_cur, meas = b_wx, a_wu, meas_w
+                f_cur, s_cur = f_w, s_w
+                history.append(dict(step=1, error=err_w, height_cm=meas_w['height_cm'],
+                                    bust_cm=meas_w['bust_cm'], waist_cm=meas_w['waist_cm'], hip_cm=meas_w['hip_cm']))
+            else:
+                f_cur, s_cur = f_0, s_0
+        except ValueError:
+            b_warm = None
+
+    start_step = 1 if (b_warm is not None and len(history) >= 1) else 0
+    if start_step == 1 and prof is not None:
+        b_cur, a_cur = refine_step(best_b, best_a, f_cur, f_goal, w_f, prof, locks,
+                                   s_cur, s_goal, w_s, use_abmx=use_abmx,
+                                   b_anchor=b_init_use, clothed_loose=clothed_loose)
+        b_cur, meas = solve_height_fn(target_cm, b_cur, a_cur)
+
+    for step in range(start_step, iterations + 1):
         pf, ps = render_fn(step, b_cur, a_cur, s_goal is not None)
         try:
             f_cur, _, mf, _ = analyze_front(image(pf))
@@ -247,7 +288,7 @@ def optimize_body(b_init, abmx_init, target_cm, f_goal, w_f, prof, render_fn, so
             best_b = b_cur.copy()
             best_a = a_cur.copy()
             best_meas = meas
-            history.append(dict(step=step, error=err, height_cm=meas['height_cm'],
+            history.append(dict(step=step + (1 if b_warm is not None else 0), error=err, height_cm=meas['height_cm'],
                                 bust_cm=meas['bust_cm'], waist_cm=meas['waist_cm'], hip_cm=meas['hip_cm']))
         elif step > 0:
             # Try one damped midpoint before stopping so slight overshoot recovers cleanly
@@ -273,7 +314,7 @@ def optimize_body(b_init, abmx_init, target_cm, f_goal, w_f, prof, render_fn, so
                 best_meas = meas_damp
                 f_cur, s_cur = f_d, s_d
                 b_cur, a_cur, meas = b_damp, a_damp, meas_damp
-                history.append(dict(step=step, error=err_d, height_cm=meas_damp['height_cm'],
+                history.append(dict(step=step + (1 if b_warm is not None else 0), error=err_d, height_cm=meas_damp['height_cm'],
                                     bust_cm=meas_damp['bust_cm'], waist_cm=meas_damp['waist_cm'], hip_cm=meas_damp['hip_cm']))
             else:
                 break
@@ -298,20 +339,30 @@ def calibrate_merged_proportions(
     render_bare_fn,
     render_clothed_fn,
     solve_height_fn,
+    use_abmx=False,
 ):
-    """Post-merge visual calibration of head-shoulder, neck transition & limb continuity with real hair active."""
+    """Dual-system proportion calibration: 3D/bare skeletal ratios first, clothed+haired check second (non-destructive)."""
+    from . import body_maker
+
     _, _, mt, _ = analyze_front(target_body_rgb)
     t_prop = mt.get('proportions', {})
+    t_skel = mt.get('skeletal_proportions') or t_prop
     t_loose = bool(mt.get('clothed_loose', False))
-    t_head_h = float(t_prop.get('true_head_height_ratio', 0.135))
-    t_f2sh = float(t_prop.get('face_to_sh_bone', 0.62))
+    t_head_h = float(t_skel.get('true_head_height_ratio', 0.135))
+    t_f2sh = float(t_skel.get('face_to_sh_bone', 0.62))
+    t_sh_r = float(t_skel.get('sh_bone_ratio', 0.195))
     t_vhs = float(t_prop.get('visual_head_to_shoulder', 0.58))
-    t_neck = float(t_prop.get('neck_to_head_ratio', 0.34))
+    t_neck = float(t_skel.get('neck_to_head_ratio', 0.34))
+    t_ul = float(t_skel.get('upper_lower_ratio', 0.0))
+    t_tc = float(t_skel.get('thigh_to_calf_ratio', 0.0))
+    t_arm_h = float(t_skel.get('arm_to_height_ratio', 0.0))
+    t_h3d = float(np.clip(0.132 - 0.0005 * (float(target_cm) - 160.0), 0.122, 0.136))
 
-    # Clamp & enforce neck-shoulder-limb anatomical harmony first without mutating face sliders/hair
+    # Clamp & enforce neck-shoulder-limb anatomical harmony without touching face/hair
     b_work = clamp_body_sliders(b_in, has_side=False, b_anchor=b_in, clothed_loose=t_loose)
-    b_work[10] = float(np.clip(b_work[10], 0.32, 0.54))
-    b_work[12] = float(np.clip(b_work[12], 0.44, 0.66))
+    b_work[[7, 8, 32]] = np.asarray(b_in, dtype=np.float32)[[7, 8, 32]]
+    b_work[10] = float(np.clip(b_work[10], 0.34, 0.54))
+    b_work[12] = float(np.clip(b_work[12], 0.42, 0.66))
     b_work[29] = float(np.clip(b_work[29], 0.38, 0.58))
     if t_loose:
         b_work[30] = float(np.clip(b_work[30], 0.24, 0.65))
@@ -323,65 +374,126 @@ def calibrate_merged_proportions(
         b_work[26] = float(np.clip(mid_leg + np.sign(b_work[26] - mid_leg) * 0.08, 0.18, 0.78))
         b_work[27] = float(np.clip(mid_leg - np.sign(b_work[26] - mid_leg) * 0.08, 0.18, 0.78))
 
-    def _eval(b_cand, tag):
-        b_ex, meas = solve_height_fn(target_cm, b_cand, abmx_in)
-        cp = None
-        if render_clothed_fn is not None:
-            pf_c = render_clothed_fn(f'pcal_c_{tag}', b_ex, abmx_in)
-            try:
-                _, _, mc_c, _ = analyze_front(image(pf_c))
-                cp = mc_c.get('proportions', {})
-            except ValueError:
-                cp = None
-        if cp is None:
-            pf = render_bare_fn(f'pcal_b_{tag}', b_ex, abmx_in)
-            _, _, mc, _ = analyze_front(image(pf))
-            cp = mc.get('proportions', {})
-        # Joint visual proportion error (true head height ratio + clothed visual head-to-shoulder + neck-head balance)
-        e_h = abs(float(cp.get('true_head_height_ratio', t_head_h)) - t_head_h) / 0.015
-        e_vhs = abs(float(cp.get('visual_head_to_shoulder', t_vhs)) - t_vhs) / 0.055
-        e_neck = abs(float(cp.get('neck_to_head_ratio', t_neck)) - t_neck) / 0.12
-        err = 0.50 * e_h + 0.38 * e_vhs + 0.12 * e_neck
-        return err, b_ex, meas, cp
+    cur_abmx = np.asarray(abmx_in, dtype=np.float32).copy()
+    cur_ext = {}
+    body_maker.reset_body_ext_abmx()
 
-    best_err, best_b, best_meas, best_cp = _eval(b_work, 'init')
-    init_err, init_cp = best_err, dict(best_cp)
+    def _eval_bare(b_cand, a_cand, ext_cand, tag):
+        if use_abmx:
+            body_maker.apply_body_ext_abmx(ext_cand)
+        b_ex, meas = solve_height_fn(target_cm, b_cand, a_cand)
+        pf = render_bare_fn(f'pcal_b_{tag}', b_ex, a_cand)
+        _, _, mc, _ = analyze_front(image(pf))
+        sp = mc.get('skeletal_proportions') or mc.get('proportions', {})
+        e_h = abs(float(sp.get('true_head_height_ratio', t_head_h)) - t_head_h) / 0.015
+        e_f2sh = abs(float(sp.get('face_to_sh_bone', t_f2sh)) - t_f2sh) / 0.055
+        e_sh = abs(float(sp.get('sh_bone_ratio', t_sh_r)) - t_sh_r) / 0.020
+        e_neck = abs(float(sp.get('neck_to_head_ratio', t_neck)) - t_neck) / 0.12
+        h3d = float(meas.get('head_h_ratio', -1.0))
+        e_3d = abs(h3d - t_h3d) / 0.014 if h3d > 0 else 0.0
+        err = 0.34 * e_h + 0.30 * e_f2sh + 0.16 * e_sh + 0.10 * e_neck + 0.10 * e_3d
+        if t_ul > 0.1 and float(meas.get('upper_lower_3d', -1.0)) > 0:
+            err += 0.10 * abs(float(sp.get('upper_lower_ratio', t_ul)) - t_ul) / 0.045
+        return float(err), b_ex, a_cand.copy(), dict(ext_cand or {}), meas, sp
 
-    for it in range(3):
-        dh = t_head_h - float(best_cp.get('true_head_height_ratio', t_head_h))
-        dv = t_vhs - float(best_cp.get('visual_head_to_shoulder', t_vhs))
-        if abs(dh) < 0.004 and abs(dv) < 0.025:
+    best_err, best_b, best_a, best_ext, best_meas, best_sp = _eval_bare(b_work, cur_abmx, cur_ext, 'init')
+    init_err, init_sp = best_err, dict(best_sp)
+
+    # Stage 1: Clothing/hair-invariant skeletal loop
+    for it in range(4):
+        dh = t_head_h - float(best_sp.get('true_head_height_ratio', t_head_h))
+        df = t_f2sh - float(best_sp.get('face_to_sh_bone', t_f2sh))
+        dsh = t_sh_r - float(best_sp.get('sh_bone_ratio', t_sh_r))
+        if abs(dh) < 0.004 and abs(df) < 0.025 and abs(dsh) < 0.010:
             break
         cand = best_b.copy()
-        cand[9] = float(np.clip(best_b[9] + np.clip(dh * 5.0 + dv * 0.45, -0.14, 0.14), 0.36, 0.88))
-        if dv < -0.04:
-            cand[12] = float(np.clip(best_b[12] + min(0.06, -dv * 0.35), 0.44, 0.66))
-            cand[29] = float(np.clip(best_b[29] + min(0.05, -dv * 0.25), 0.38, 0.58))
-        elif dv > 0.04:
-            cand[12] = float(np.clip(best_b[12] - min(0.06, dv * 0.35), 0.44, 0.66))
-            cand[29] = float(np.clip(best_b[29] - min(0.05, dv * 0.25), 0.38, 0.58))
-        err_c, b_c, m_c, cp_c = _eval(cand, f'it{it}')
-        if err_c < best_err - 0.02:
-            best_err, best_b, best_meas, best_cp = err_c, b_c, m_c, cp_c
+        cand[9] = float(np.clip(best_b[9] + np.clip(dh * 4.5 + df * 0.35, -0.12, 0.12), 0.38, 0.84))
+        sh_delta = float(np.clip(dsh * 2.2 - df * 0.18, -0.06, 0.06))
+        cand[12] = float(np.clip(best_b[12] + sh_delta, 0.42, 0.66))
+        cand[29] = float(np.clip(best_b[29] + 0.70 * sh_delta, 0.38, 0.58))
+        if abs(cand[12] - cand[29]) > 0.12:
+            cand[29] = float(np.clip(cand[12] - np.sign(cand[12] - cand[29]) * 0.12, 0.38, 0.58))
+        cand[10] = float(np.clip(0.75 * best_b[10] + 0.25 * (cand[12] - 0.05), 0.34, 0.54))
+        err_c, b_c, a_c, e_c, m_c, sp_c = _eval_bare(cand, best_a, best_ext, f'it{it}')
+        if err_c < best_err - 0.015:
+            best_err, best_b, best_a, best_ext, best_meas, best_sp = err_c, b_c, a_c, e_c, m_c, sp_c
         else:
             break
 
-    cl_path = render_clothed_fn('pcal_clothed', best_b, abmx_in) if render_clothed_fn else None
+    # Optional Stage 1b: Safe skeletal ABMX polish (leg/spine/arm/shoulder + cf_J_Neck / cf_J_Hand)
+    if use_abmx:
+        cand_a = best_a.copy()
+        cand_ext = dict(best_ext)
+        if t_ul > 0.1 and float(best_sp.get('upper_lower_ratio', 0.0)) > 0.1:
+            dul = t_ul - float(best_sp['upper_lower_ratio'])
+            cand_a[2] = float(np.clip(cand_a[2] + np.clip(dul * 0.35, -0.05, 0.05), 0.92, 1.07))
+            cand_a[0] = float(np.clip(cand_a[0] - np.clip(dul * 0.30, -0.05, 0.05), 0.92, 1.08))
+            cand_a[1] = float(np.clip(cand_a[1] - np.clip(dul * 0.25, -0.05, 0.05), 0.92, 1.08))
+        if t_tc > 0.5 and float(best_sp.get('thigh_to_calf_ratio', 0.0)) > 0.5:
+            dtc = t_tc - float(best_sp['thigh_to_calf_ratio'])
+            cand_a[0] = float(np.clip(cand_a[0] + np.clip(dtc * 0.12, -0.04, 0.04), 0.92, 1.08))
+            cand_a[1] = float(np.clip(cand_a[1] - np.clip(dtc * 0.12, -0.04, 0.04), 0.92, 1.08))
+        if t_arm_h > 0.1 and float(best_sp.get('arm_to_height_ratio', 0.0)) > 0.1:
+            darm = t_arm_h - float(best_sp['arm_to_height_ratio'])
+            cand_a[3] = float(np.clip(cand_a[3] + np.clip(darm * 0.45, -0.05, 0.05), 0.93, 1.06))
+        dsh_a = t_sh_r - float(best_sp.get('sh_bone_ratio', t_sh_r))
+        cand_a[4] = float(np.clip(cand_a[4] + np.clip(dsh_a * 0.60, -0.05, 0.05), 0.93, 1.07))
+
+        # Subtle neck length from neck_to_head_ratio & slight realistic hand slimming
+        dneck = t_neck - float(best_sp.get('neck_to_head_ratio', t_neck))
+        nlen = float(np.clip(1.0 + np.clip(dneck * 0.25, -0.06, 0.05), 0.92, 1.06))
+        cand_ext = {'neck_len': round(nlen, 4), 'hand_scale': 0.95}
+        err_a, b_a, a_res, e_res, m_a, sp_a = _eval_bare(best_b, cand_a, cand_ext, 'abmx')
+        if err_a <= best_err + 0.015:
+            best_err, best_b, best_a, best_ext, best_meas, best_sp = err_a, b_a, a_res, e_res, m_a, sp_a
+        else:
+            body_maker.apply_body_ext_abmx(best_ext)
+
+    # Stage 2: Clothed + haired visual check (NON-DESTRUCTIVE — never modifies shoulder/arm sliders!)
+    cl_path = render_clothed_fn('pcal_clothed', best_b, best_a) if render_clothed_fn else None
     cl_cp = {}
+    cl_rep = {}
     if cl_path is not None:
         try:
             _, _, m_cl, _ = analyze_front(image(cl_path))
             cl_cp = m_cl.get('proportions', {})
+            cl_rep = m_cl.get('clothed_proportions', {})
+            sh_ov = float(cl_rep.get('sh_overhang', 1.5))
+            if (not t_loose) and sh_ov < 1.22:
+                dv_cl = t_vhs - float(cl_rep.get('visual_head_to_shoulder', t_vhs))
+                if abs(dv_cl) > 0.08:
+                    cand_h = best_b.copy()
+                    cand_h[9] = float(np.clip(best_b[9] + np.clip(dv_cl * 0.18, -0.03, 0.03), 0.38, 0.84))
+                    err_h, b_h, a_h, e_h, m_h, sp_h = _eval_bare(cand_h, best_a, best_ext, 'cl_head')
+                    if err_h <= best_err + 0.10:
+                        pf_cl2 = render_clothed_fn('pcal_clothed2', b_h, a_h)
+                        _, _, m_cl2, _ = analyze_front(image(pf_cl2))
+                        cl_rep2 = m_cl2.get('clothed_proportions', {})
+                        if abs(t_vhs - float(cl_rep2.get('visual_head_to_shoulder', t_vhs))) < abs(dv_cl) - 0.015:
+                            best_err, best_b, best_a, best_ext, best_meas, best_sp = err_h, b_h, a_h, e_h, m_h, sp_h
+                            cl_cp = m_cl2.get('proportions', {})
+                            cl_rep = cl_rep2
         except ValueError:
             cl_cp = {}
+
+    if use_abmx:
+        body_maker.reset_body_ext_abmx()
 
     diag = dict(
         init_err=round(float(init_err), 4),
         best_err=round(float(best_err), 4),
         target_proportions=t_prop,
-        init_proportions=init_cp,
-        final_proportions=best_cp,
+        target_skeletal=t_skel,
+        init_proportions=init_sp,
+        final_proportions=best_sp,
+        skeletal_report=dict(bare_2d=best_sp, bodymeasure_3d=best_meas),
+        clothed_report=dict(
+            proportions=cl_rep,
+            sleeve_warning=bool(float(cl_rep.get('sh_overhang', 1.0)) >= 1.22 or t_loose),
+        ),
         clothed_proportions=cl_cp,
+        abmx=best_a.tolist(),
+        ext_abmx=best_ext,
         head_size_slider=round(float(best_b[9]), 4),
     )
     return best_b, best_meas, diag

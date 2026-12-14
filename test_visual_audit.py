@@ -222,6 +222,65 @@ def test_v37_bidirectional_jaw_cheek_metrics():
     assert cmp_slim['scores']['feature_prominence_score'] < 1.0
 
 
+def test_v38_hairtree_and_crown_artifacts():
+    # 1. F12-style hairtree (bundle s_01 parents with verts=0 in walk tree -> inherits child verts in SMR)
+    f12_txt = """
+=== objHair[0] (Back) ===
+  - c_J_hairB_top | lpos=(0,0,0) | abmx=Y
+  SMR cf_O_hairback_00: rootBone=c_J_hairB_top boundsCenter=(0,0,0) boundsSize=(1,1,1) bones=2
+=== objHair[1] (Front) ===
+  - c_J_hairF_top | lpos=(0,0,0) | abmx=Y
+    - c_J_hair_FL_s_01 | lpos=(0,0,0) | abmx=Y
+      - c_J_hair_FLa_01 | lpos=(0,0,0) | abmx=Y
+    - c_J_hair_FR_s_01 | lpos=(0,0,0) | abmx=Y
+      - c_J_hair_FRa_01 | lpos=(0,0,0) | abmx=Y
+  SMR cf_O_hairfront_12_01: rootBone=c_J_hairF_top boundsCenter=(0,0,0) boundsSize=(1,1,1) bones=4
+    bone[0]: c_J_hairF_top (parent=c_N_J_hair_front_12) verts=2548 y=[0.46,1.72]
+    bone[1]: c_J_hair_FLa_01 (parent=c_J_hair_FL_s_01) verts=1309 y=[0.2,1.5]
+    bone[2]: c_J_hair_FRa_01 (parent=c_J_hair_FR_s_01) verts=1560 y=[0.2,1.5]
+"""
+    p12 = hair_head.parse_hairtree_text(f12_txt)
+    assert p12['front_root'] == 'c_J_hairF_top'
+    assert p12['back_root'] == 'c_J_hairB_top'
+    assert p12['left_part_bone'] == 'c_J_hair_FL_s_01', p12
+    assert p12['right_part_bone'] == 'c_J_hair_FR_s_01', p12
+
+    # 2. F3-style hairtree (c_J_hairFLa_s_01 / c_J_hairFRa_s_01 naming without underscore before FL/FR)
+    f3_txt = """
+=== objHair[1] (Front) ===
+  - c_J_hairF_top | lpos=(0,0,0) | abmx=Y
+    - c_J_hairFLa_s_01 | lpos=(0,0,0) | abmx=Y
+    - c_J_hairFRa_s_01 | lpos=(0,0,0) | abmx=Y
+  SMR cf_O_hairfront_03_01: rootBone=c_J_hairF_top boundsCenter=(0,0,0) boundsSize=(1,1,1) bones=1
+"""
+    p3 = hair_head.parse_hairtree_text(f3_txt)
+    assert p3['front_root'] == 'c_J_hairF_top'
+    assert p3['left_part_bone'] == 'c_J_hairFLa_s_01', p3
+    assert p3['right_part_bone'] == 'c_J_hairFRa_s_01', p3
+
+    # 3. F0 empty front slot
+    f0_txt = "=== objHair[0] (Back) ===\n  SMR back: rootBone=c_J_hairB_top bones=1\n=== objHair[1] (Front) ===\n  <null>\n"
+    p0 = hair_head.parse_hairtree_text(f0_txt)
+    assert p0['front_root'] is None and p0['left_part_bone'] is None
+
+    # 4. Crown artifacts: clean vs scalp gap vs horizontal shelf seam
+    clean_f = np.full((512, 512, 3), (38, 34, 32), dtype=np.uint8)
+    clean_t = np.full((512, 512, 3), (120, 120, 120), dtype=np.uint8)
+    clean_t[80:280, 140:372] = (38, 34, 32)
+    a_clean = hair_head.measure_crown_artifacts(clean_f, clean_t)
+    assert a_clean['crown_gap'] == 0.0 and a_clean['crown_seam'] < 2.0 and a_clean['row_jump'] < 2.0, a_clean
+
+    gap_t = clean_t.copy()
+    gap_t[120:155, 240:272] = (232, 198, 178)
+    a_gap = hair_head.measure_crown_artifacts(clean_f, gap_t)
+    assert a_gap['crown_gap'] > 0.15, a_gap
+
+    seam_t = clean_t.copy()
+    seam_t[160:240, 150:362] = (92, 86, 82)
+    a_seam = hair_head.measure_crown_artifacts(clean_f, seam_t)
+    assert a_seam['crown_seam'] > a_clean['crown_seam'] + 10.0 and a_seam['row_jump'] > 25.0, a_seam
+
+
 def main():
     test_self_and_anti_symmetry()
     print('  [PASS] test_self_and_anti_symmetry')
@@ -235,6 +294,8 @@ def main():
     print('  [PASS] test_v36_skin_immunity_spider_strands_and_ear_vis')
     test_v37_bidirectional_jaw_cheek_metrics()
     print('  [PASS] test_v37_bidirectional_jaw_cheek_metrics')
+    test_v38_hairtree_and_crown_artifacts()
+    print('  [PASS] test_v38_hairtree_and_crown_artifacts')
     print('VisualAudit offline unit suite: ALL PASSED')
 
 

@@ -101,6 +101,194 @@ public sealed partial class FaceLab {
         return y.ToString("R", Inv);
     }
 
+    static void WalkHairNode(Transform tr, BoneController bc, StringBuilder sb, int depth, ref int count, int maxNodes) {
+        if (tr == null || count >= maxNodes) return;
+        count++;
+        string indent = new string(' ', depth * 2);
+        var smr = tr.GetComponent<SkinnedMeshRenderer>();
+        var mf = tr.GetComponent<MeshFilter>();
+        string tags = "";
+        if (smr != null) tags += " [SMR:" + (smr.sharedMesh != null ? smr.sharedMesh.vertexCount.ToString() : "null") + ",read=" + (smr.sharedMesh != null && smr.sharedMesh.isReadable) + "]";
+        if (mf != null) tags += " [MF]";
+        BoneLocation floc = BoneLocation.Unknown;
+        bool inAbmx = false;
+        if (bc != null && bc.BoneSearcher != null) {
+            try { inAbmx = bc.BoneSearcher.FindBone(tr.name, ref floc) != null; } catch { inAbmx = false; }
+        }
+        sb.AppendLine(string.Format(
+            Inv,
+            "{0}- {1} | lpos=({2:F4},{3:F4},{4:F4}) | lrot=({5:F1},{6:F1},{7:F1}) | lscl=({8:F3},{9:F3},{10:F3}) | wpos=({11:F4},{12:F4},{13:F4}) | abmx={14}{15}",
+            indent, tr.name,
+            tr.localPosition.x, tr.localPosition.y, tr.localPosition.z,
+            tr.localEulerAngles.x, tr.localEulerAngles.y, tr.localEulerAngles.z,
+            tr.localScale.x, tr.localScale.y, tr.localScale.z,
+            tr.position.x, tr.position.y, tr.position.z,
+            inAbmx ? "Y" : "N", tags
+        ));
+        for (int ci = 0; ci < tr.childCount && count < maxNodes; ci++) {
+            WalkHairNode(tr.GetChild(ci), bc, sb, depth + 1, ref count, maxNodes);
+        }
+    }
+
+    string HairTree(ChaControl c, string[] args) {
+        var bc = c.GetComponent<BoneController>();
+        if (bc != null && bc.BoneSearcher != null) bc.BoneSearcher.ClearCache(false);
+        var sb = new StringBuilder();
+        string[] partNames = new string[] { "Back", "Front", "Side", "Option" };
+        if (c.fileHair != null && c.fileHair.parts != null) {
+            sb.Append("HairPartIDs: ");
+            for (int i = 0; i < c.fileHair.parts.Length; i++) {
+                sb.Append(string.Format(Inv, "[{0}]={1} ", i, c.fileHair.parts[i].id));
+            }
+            sb.AppendLine();
+        }
+        if (c.objHair != null && c.objHair.Length > 1 && c.objHair[1] != null) {
+            sb.Append("FrontParentChain: ");
+            var p = c.objHair[1].transform.parent;
+            int hop = 0;
+            while (p != null && hop < 12) {
+                sb.Append(p.name + " <- ");
+                if (p == c.transform || (c.objBodyBone != null && p == c.objBodyBone.transform)) break;
+                p = p.parent;
+                hop++;
+            }
+            sb.AppendLine();
+        }
+        if (c.objHair != null) {
+            for (int i = 0; i < Math.Min(3, c.objHair.Length); i++) {
+                var go = c.objHair[i];
+                sb.AppendLine(string.Format(Inv, "=== objHair[{0}] ({1}) ===", i, i < partNames.Length ? partNames[i] : "?"));
+                if (go == null) { sb.AppendLine("  <null>"); continue; }
+                int cnt = 0;
+                WalkHairNode(go.transform, bc, sb, 1, ref cnt, 160);
+                var smrs = go.GetComponentsInChildren<SkinnedMeshRenderer>(true);
+                foreach (var smr in smrs) {
+                    var rb = smr.rootBone;
+                    sb.AppendLine(string.Format(
+                        Inv,
+                        "  SMR {0}: rootBone={1} boundsCenter=({2:F4},{3:F4},{4:F4}) boundsSize=({5:F4},{6:F4},{7:F4}) bones={8}",
+                        smr.name, rb != null ? rb.name : "null",
+                        smr.bounds.center.x, smr.bounds.center.y, smr.bounds.center.z,
+                        smr.bounds.size.x, smr.bounds.size.y, smr.bounds.size.z,
+                        smr.bones != null ? smr.bones.Length : 0
+                    ));
+                    if (smr.bones != null) {
+                        var mesh = smr.sharedMesh;
+                        int nBones = smr.bones.Length;
+                        int[] vCounts = new int[nBones];
+                        float[] minY = new float[nBones];
+                        float[] maxY = new float[nBones];
+                        for (int bi = 0; bi < nBones; bi++) { minY[bi] = 999f; maxY[bi] = -999f; }
+                        if (mesh != null && mesh.isReadable) {
+                            var verts = mesh.vertices;
+                            var bws = mesh.boneWeights;
+                            if (verts != null && bws != null && verts.Length == bws.Length) {
+                                for (int vi = 0; vi < verts.Length; vi++) {
+                                    var bw = bws[vi];
+                                    float vy = verts[vi].y;
+                                    int[] idxs = new int[] { bw.boneIndex0, bw.boneIndex1, bw.boneIndex2, bw.boneIndex3 };
+                                    float[] wts = new float[] { bw.weight0, bw.weight1, bw.weight2, bw.weight3 };
+                                    for (int k = 0; k < 4; k++) {
+                                        if (wts[k] > 0.05f && idxs[k] >= 0 && idxs[k] < nBones) {
+                                            int bidx = idxs[k];
+                                            vCounts[bidx]++;
+                                            if (vy < minY[bidx]) minY[bidx] = vy;
+                                            if (vy > maxY[bidx]) maxY[bidx] = vy;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for (int bi = 0; bi < nBones; bi++) {
+                            var btr = smr.bones[bi];
+                            string bname = btr != null ? btr.name : "null";
+                            string bpar = (btr != null && btr.parent != null) ? btr.parent.name : "null";
+                            string yinfo = vCounts[bi] > 0 ? string.Format(Inv, " verts={0} y=[{1:F4},{2:F4}]", vCounts[bi], minY[bi], maxY[bi]) : " verts=0";
+                            sb.AppendLine(string.Format(Inv, "    bone[{0}]: {1} (parent={2}){3}", bi, bname, bpar, yinfo));
+                        }
+                    }
+                }
+            }
+        }
+        string outPath = P("hairtree.txt");
+        File.WriteAllText(outPath, sb.ToString(), Encoding.UTF8);
+        return "hairtree.txt";
+    }
+
+    string BoneMod(ChaControl c, string[] args) {
+        var bc = c.GetComponent<BoneController>();
+        if (!bc) throw new Exception("ABMX controller unavailable");
+        if (args.Length < 2) throw new ArgumentException("bonemod <list|get|reset|set>");
+        string sub = args[1];
+        if (sub == "list") {
+            var parts = new List<string>();
+            foreach (var m in bc.GetAllModifiers(BoneLocation.BodyTop)) {
+                if (m == null || m.IsEmpty()) continue;
+                var d = m.CoordinateModifiers[0];
+                parts.Add(string.Format(
+                    Inv,
+                    "{0}:pos=({1:R},{2:R},{3:R})|scl=({4:R},{5:R},{6:R})|rot=({7:R},{8:R},{9:R})|len={10:R}|hasTr={11}",
+                    m.BoneName,
+                    d.PositionModifier.x, d.PositionModifier.y, d.PositionModifier.z,
+                    d.ScaleModifier.x, d.ScaleModifier.y, d.ScaleModifier.z,
+                    d.RotationModifier.x, d.RotationModifier.y, d.RotationModifier.z,
+                    d.LengthModifier, m.BoneTransform != null
+                ));
+            }
+            return string.Join(";", parts.ToArray());
+        }
+        if (args.Length < 3) throw new ArgumentException("missing boneName");
+        string boneName = args[2];
+        if (sub == "get") {
+            var m = bc.GetModifier(boneName, BoneLocation.BodyTop);
+            if (m == null) return "none";
+            var d = m.CoordinateModifiers[0];
+            return string.Format(
+                Inv,
+                "{0}:pos=({1:R},{2:R},{3:R})|scl=({4:R},{5:R},{6:R})|rot=({7:R},{8:R},{9:R})|len={10:R}|hasTr={11}",
+                boneName,
+                d.PositionModifier.x, d.PositionModifier.y, d.PositionModifier.z,
+                d.ScaleModifier.x, d.ScaleModifier.y, d.ScaleModifier.z,
+                d.RotationModifier.x, d.RotationModifier.y, d.RotationModifier.z,
+                d.LengthModifier, m.BoneTransform != null
+            );
+        }
+        if (sub == "reset") {
+            var m = bc.GetModifier(boneName, BoneLocation.BodyTop);
+            if (m != null) {
+                var d = m.CoordinateModifiers[0];
+                d.ScaleModifier = Vector3.one;
+                d.LengthModifier = 1f;
+                d.PositionModifier = Vector3.zero;
+                d.RotationModifier = Vector3.zero;
+                bc.NeedsFullRefresh = true;
+            }
+            return "reset " + boneName;
+        }
+        if (sub == "set") {
+            if (args.Length < 6) throw new ArgumentException("bonemod set <bone> <px,py,pz> <sx,sy,sz> <rx,ry,rz> [len]");
+            if (bc.BoneSearcher != null) bc.BoneSearcher.ClearCache(false);
+            Vector3 pos = ParseVec3(args[3]);
+            pos = new Vector3(Mathf.Clamp(pos.x, -0.25f, 0.25f), Mathf.Clamp(pos.y, -0.25f, 0.25f), Mathf.Clamp(pos.z, -0.25f, 0.25f));
+            Vector3 scl = ParseVec3(args[4]);
+            scl = new Vector3(Mathf.Clamp(scl.x, 0.5f, 1.8f), Mathf.Clamp(scl.y, 0.5f, 1.8f), Mathf.Clamp(scl.z, 0.5f, 1.8f));
+            Vector3 rot = ParseVec3(args[5]);
+            rot = new Vector3(Mathf.Clamp(rot.x, -45f, 45f), Mathf.Clamp(rot.y, -45f, 45f), Mathf.Clamp(rot.z, -45f, 45f));
+            float len = args.Length > 6 ? Mathf.Clamp(float.Parse(args[6], Inv), 0.5f, 1.8f) : 1f;
+            var m = bc.GetOrAddModifier(boneName, BoneLocation.BodyTop);
+            var d = m.CoordinateModifiers[0];
+            d.PositionModifier = pos;
+            d.ScaleModifier = scl;
+            d.RotationModifier = rot;
+            d.LengthModifier = len;
+            bc.NeedsFullRefresh = true;
+            BoneLocation bloc = BoneLocation.Unknown;
+            bool found = bc.BoneSearcher != null && bc.BoneSearcher.FindBone(boneName, ref bloc) != null;
+            return string.Format(Inv, "{0}|hasTr={1}|found={2}|pos={3}|scl={4}|rot={5}|len={6:R}", boneName, m.BoneTransform != null, found, FmtVec3(pos), FmtVec3(scl), FmtVec3(rot), len);
+        }
+        throw new ArgumentException("unknown bonemod subcommand: " + sub);
+    }
+
     string FaceAbmx(ChaControl c, string[] args) {
         var bc = c.GetComponent<BoneController>();
         if (!bc) throw new Exception("ABMX controller unavailable");
