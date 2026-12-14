@@ -78,7 +78,7 @@ class Project:
         if not dst.exists():shutil.copyfile(p,dst)
         if digest(dst)!=self.data['template']:raise ValueError('工作副本已变化')
         return name
-    def capture(self,x,parents,seed,label,z,abmx30=None,appear=None,overlay=None):
+    def capture(self,x,parents,seed,label,z,abmx30=None,appear=None,overlay=None,eye_under=None,brow_under=None,headscale=None):
         self.check()
         i=uid()
         z_arr=np.asarray(z,dtype=np.float32)
@@ -99,10 +99,17 @@ class Project:
             if appear is not None:
                 from .appearance import set_appear
                 set_appear(appear)
-        if overlay is not None:
+        if headscale is not None:
+            maker.request('headscale',f'{headscale[0]:.4f},{headscale[1]:.4f},{headscale[2]:.4f}')
+        if overlay is not None or eye_under is not None or brow_under is not None:
             from .face_overlay import set_overlay
-            set_overlay(None,'under');set_overlay(None,'over')
-            set_overlay(self.folder/overlay['file'],mode=overlay['mode'])
+            maker.request('faceoverlay','clearall')
+            if eye_under is not None:
+                set_overlay(self.folder/eye_under['file'],mode='eyeunder')
+            if brow_under is not None:
+                set_overlay(self.folder/brow_under['file'],mode='eyebrow')
+            if overlay is not None:
+                set_overlay(self.folder/overlay['file'],mode=overlay['mode'])
         path=maker.render(i,x,.55)
         dest=self.folder/path.name
         path.rename(dest)
@@ -137,6 +144,9 @@ class Project:
         if abmx30 is not None:rec['abmx30']={k:np.asarray(v,dtype=np.float32).tolist() for k,v in abmx30.items()}
         if appear is not None:rec['appear']=appear
         if overlay is not None:rec['overlay']=overlay
+        if eye_under is not None:rec['eye_under']=eye_under
+        if brow_under is not None:rec['brow_under']=brow_under
+        if headscale is not None:rec['headscale']=list(headscale)
         self.data['candidates'][i]=rec
         if parents and 'iris' in self.item(parents[0]):self.item(i)['iris']=self.item(parents[0])['iris']
         return i
@@ -376,8 +386,18 @@ class Project:
                     from .appearance import set_appear,read_appear
                     set_appear(ap)
             ov=c_item.get('overlay')
+            eu=c_item.get('eye_under')
+            bu=c_item.get('brow_under')
+            hs=c_item.get('headscale')
             from .face_overlay import set_overlay
-            set_overlay(None,'under');set_overlay(None,'over')
+            if eu is not None or bu is not None or hs is not None:
+                maker.request('faceoverlay','clearall')
+            else:
+                set_overlay(None,'under');set_overlay(None,'over')
+            if hs is not None:
+                maker.request('headscale',f'{hs[0]:.4f},{hs[1]:.4f},{hs[2]:.4f}')
+            if eu is not None:set_overlay(self.folder/eu['file'],mode='eyeunder')
+            if bu is not None:set_overlay(self.folder/bu['file'],mode='eyebrow')
             if ov is not None:set_overlay(self.folder/ov['file'],mode=ov['mode'])
             self.check()
             shot=maker.render(name+'_preview',x,.6)
@@ -390,9 +410,16 @@ class Project:
                 from .periocular import iris_state
                 if not np.allclose(iris_state(card),self.iris(i),atol=1e-5):raise ValueError('虹膜参数与预览不匹配')
             self.report('正在重新加载并检查正脸')
-            set_overlay(None,'under');set_overlay(None,'over')
+            if eu is not None or bu is not None or hs is not None:
+                maker.request('faceoverlay','clearall')
+                maker.request('headscale','reset')
+            else:
+                set_overlay(None,'under');set_overlay(None,'over')
             maker.load(template)
             loaded=maker.load(name)
+            if hs is not None:
+                hs_rel=[float(v) for v in maker.request('headscale').split(',')]
+                if not np.allclose(hs_rel,hs,atol=1e-3,rtol=0):raise ValueError('重载后头型比例变化')
             if not np.allclose(loaded,x,atol=1e-6,rtol=0):raise ValueError('重载后参数变化')
             if ab30 is not None:
                 if z_arr is not None and not np.allclose(maker.extras()[:5],z_arr[:5],rtol=0,atol=1e-5):raise ValueError('重载后眉毛位置发生变化')
@@ -407,7 +434,11 @@ class Project:
             check=maker.capture(name+'_reload')
             region=lambda p:image(p)[115:415,115:397].astype(float)
             err=float(np.abs(region(source)-region(check)).mean())
-            set_overlay(None,'under');set_overlay(None,'over')
+            if eu is not None or bu is not None or hs is not None:
+                maker.request('faceoverlay','clearall')
+                maker.request('headscale','reset')
+            else:
+                set_overlay(None,'under');set_overlay(None,'over')
             if err>3:raise ValueError('重载预览差异过大 %.2f，请检查外观插件'%err)
         self.check()
         dest=self.folder/'exports'
@@ -781,3 +812,48 @@ class Project:
             abmx=False,focus='贴图融合',seconds=round(time.monotonic()-t0,2),peakMiB=max(peak or [0]),explore=False))
         self.data['cursor']=len(self.data['rounds'])-1
         self.save()
+    def v3_state(self):
+        from . import v3_project
+        return v3_project.load_v3_state(self.folder)
+    def set_v3_toggles(self,toggles):
+        from . import v3_project
+        st=v3_project.load_v3_state(self.folder)
+        st['toggles'].update(toggles)
+        v3_project.save_v3_state(self.folder,st)
+        return st
+    def set_v3_weights(self,weights):
+        from . import v3_project
+        st=v3_project.load_v3_state(self.folder)
+        st['weights'].update(weights)
+        v3_project.save_v3_state(self.folder,st)
+        return st
+    def rollback_v3_stage(self,stage_name=None):
+        from . import v3_project
+        return v3_project.rollback_stage(self,stage_name=stage_name)
+    def record_user_pick(self,stage,cid):
+        from . import v3_project
+        st=v3_project.load_v3_state(self.folder)
+        st['user_picks'].append(dict(stage=stage,cid=cid,ts=round(time.time(),1)))
+        v3_project.save_v3_state(self.folder,st)
+        return st
+    def advance_v3_eyes(self,freeze_bones=True):
+        from . import v3_project
+        return v3_project.run_eyes_stage(self,freeze_bones=freeze_bones)
+    def advance_v3_hair(self):
+        from . import v3_project
+        return v3_project.run_hair_stage(self)
+    def advance_v3_brows(self):
+        from . import v3_project
+        return v3_project.run_brows_stage(self)
+    def advance_v3_regional_overlay(self,weights=None):
+        from . import v3_project
+        return v3_project.run_overlay_stage(self,weights=weights)
+    def run_v3_auto(self,toggles=None,weights=None):
+        from . import v3_project
+        return v3_project.run_auto_pipeline(self,toggles=toggles,weights=weights)
+    def capture_multi_angles(self,cid):
+        from . import v3_project
+        return v3_project.capture_angles(self,cid)
+    def merge_body(self,cid,body_photo,height_cm,side_photo=None,abmx=False):
+        from . import v3_project
+        return v3_project.merge_body(self,cid,body_photo,height_cm,side_photo=side_photo,abmx=abmx)

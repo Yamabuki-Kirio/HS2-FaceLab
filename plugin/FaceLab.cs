@@ -60,7 +60,8 @@ public sealed partial class FaceLab : BaseUnityPlugin {
         }catch(Exception e){Logger.LogError(e);next+=5;}
     }
     Action restore;
-    void Unlock(){if(restore!=null){var f=restore;restore=null;f();}var c=MakerAPI.InsideAndLoaded?MakerAPI.GetCharacterControl():null;if(c!=null)RestoreClothes(c);}
+    bool customEyesState = false;
+    void Unlock(){customEyesState=false;if(restore!=null){var f=restore;restore=null;f();}var c=MakerAPI.InsideAndLoaded?MakerAPI.GetCharacterControl():null;if(c!=null)RestoreClothes(c);}
     void ForceEyesOpen(ChaControl c){
         c.ChangeEyesPtn(0,false);
         c.ChangeEyesBlinkFlag(false);
@@ -74,6 +75,33 @@ public sealed partial class FaceLab : BaseUnityPlugin {
             c.eyesCtrl.CalcBlend(1f);
         }
     }
+    string EyesState(ChaControl c,string[] args){
+        if(args.Length>1 && args[1]=="reset"){
+            customEyesState=false;
+            c.ChangeLookEyesTarget(9,null,0f,0f,1f,2f);
+            ForceEyesOpen(c);
+            return "reset";
+        }
+        customEyesState=true;
+        float openRate=args.Length>1?Mathf.Clamp01(float.Parse(args[1],Inv)):1f;
+        float yaw=args.Length>2?float.Parse(args[2],Inv):0f;
+        c.ChangeEyesPtn(0,false);
+        c.ChangeEyesBlinkFlag(false);
+        c.ChangeEyesOpenMax(openRate);
+        if(c.fbsCtrl!=null && c.fbsCtrl.BlinkCtrl!=null)c.fbsCtrl.BlinkCtrl.SetFixedFlags(1);
+        if(c.eyesCtrl!=null){
+            c.eyesCtrl.SetOpenRateForce(openRate);
+            c.eyesCtrl.CalcBlend(openRate);
+        }
+        if(Mathf.Abs(yaw)<1f){
+            c.ChangeLookEyesTarget(9,null,0f,0f,1f,2f);
+        }else if(yaw>0f){
+            c.ChangeLookEyesTarget(3,null,Mathf.Clamp(Mathf.Abs(yaw)/45f,0.1f,1f),90f,1f,2f);
+        }else{
+            c.ChangeLookEyesTarget(7,null,Mathf.Clamp(Mathf.Abs(yaw)/45f,0.1f,1f),270f,1f,2f);
+        }
+        return "open="+openRate.ToString("F2",Inv)+" yaw="+yaw.ToString("F1",Inv);
+    }
     void OnDestroy(){UnpatchOverlayGlossFix();Unlock();}
     string Run(ChaControl c,string[] args){
         switch(args[0]){
@@ -84,6 +112,9 @@ public sealed partial class FaceLab : BaseUnityPlugin {
             case "appearset":return AppearSet(c,args);
             case "faceuv":return FaceUv(c,args);
             case "faceoverlay":return FaceOverlay(c,args);
+            case "overlaytpl":return OverlayDump(c,args);
+            case "headscale":return HeadScale(c,args);
+            case "eyesstate":return EyesState(c,args);
             case "bodyread":return BodyValues(c);
             case "bodyapply":return BodyApply(c,args);
             case "bodyabmx":return BodyAbmx(c,args);
@@ -103,6 +134,7 @@ public sealed partial class FaceLab : BaseUnityPlugin {
             case "pose":
                 var anim=c.animBody;
                 if(args[1]=="lock"){
+                    customEyesState=false;
                     if(restore==null){
                         float speed=anim.speed, mouth=c.GetMouthOpenMax(),eyes=c.GetEyesOpenMax();
                         int look=c.GetLookEyesPtn(), neck=c.GetLookNeckPtn(), ep=c.GetEyesPtn(), mp=c.GetMouthPtn();

@@ -1,0 +1,477 @@
+"""V3 Stage A: Photo-Driven Photorealistic Iris, Catchlight, & Ocular Geometry Studio."""
+from pathlib import Path
+import cv2
+import numpy as np
+from PIL import Image
+from . import identity, appearance, face_v2, face_overlay
+from .vision import detectors, image
+
+# Standard MediaPipe 468 periocular contour indices
+_LEFT_EYE = [33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7]
+_RIGHT_EYE = [362, 398, 384, 385, 386, 387, 388, 466, 263, 249, 390, 373, 374, 380, 381, 382]
+
+
+def _robust_rgb_median(px, lo_p=15, hi_p=85, fallback=np.array([45.0, 28.0, 22.0], np.float32)):
+    if px is None or len(px) == 0:
+        return fallback.copy()
+    luma = px @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
+    lo, hi = np.percentile(luma, lo_p), np.percentile(luma, hi_p)
+    sel = px[(luma >= lo) & (luma <= hi)]
+    if len(sel) < 3:
+        sel = px
+    return np.median(sel, axis=0).astype(np.float32)
+
+
+def extract_eye_profile(target_rgb):
+    """Extract iris palette (limbal/mid/inner), pupil ratio, size/coverage, catchlight, & sclera luma."""
+    res = detectors()[1].process(target_rgb).multi_face_landmarks or []
+    if len(res) != 1:
+        raise ValueError('无法定位目标眼部关键点')
+    h, w = target_rgb.shape[:2]
+    pts = np.array([(lm.x * w, lm.y * h) for lm in res[0].landmark], dtype=np.float32)
+
+    limbal_px, mid_px, inner_px, core_px, sclera_px = [], [], [], [], []
+    width_ratios, height_ratios, v_offsets = [], [], []
+    hl_offsets, hl_lumas = [], []
+
+    specs = [
+        (468, 469, 471, 33, 133, 159, 145, _LEFT_EYE),
+        (473, 474, 476, 362, 263, 386, 374, _RIGHT_EYE),
+    ]
+    for c_idx, e1, e2, c_in, c_out, u_lid, l_lid, poly_idx in specs:
+        cx, cy = float(pts[c_idx, 0]), float(pts[c_idx, 1])
+        rad = max(4.0, 0.5 * float(np.linalg.norm(pts[e1] - pts[e2])))
+        eye_w = max(8.0, float(np.linalg.norm(pts[c_in] - pts[c_out])))
+        eye_h = max(3.0, abs(float(pts[l_lid, 1] - pts[u_lid, 1])))
+        mid_lid_y = 0.5 * (float(pts[u_lid, 1]) + float(pts[l_lid, 1]))
+
+        width_ratios.append((2.0 * rad) / eye_w)
+        height_ratios.append((2.0 * rad) / eye_h)
+        v_offsets.append((cy - mid_lid_y) / eye_h)
+
+        x0, x1 = max(0, int(cx - rad * 1.4)), min(w, int(cx + rad * 1.4) + 1)
+        y0, y1 = max(0, int(cy - rad * 1.4)), min(h, int(cy + rad * 1.4) + 1)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        rr = np.hypot(xx - cx, yy - cy) / rad
+        patch = target_rgb[y0:y1, x0:x1].astype(np.float32)
+        pluma = patch[..., 0] * 0.299 + patch[..., 1] * 0.587 + patch[..., 2] * 0.114
+
+        eye_mask = np.zeros((y1 - y0, x1 - x0), dtype=bool)
+        tmp_u8 = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+        cv2.fillPoly(tmp_u8, [np.round(pts[poly_idx] - np.array([x0, y0])).astype(np.int32)], 1)
+        eye_mask = tmp_u8 > 0
+
+        limbal_px.append(patch[eye_mask & (rr >= 0.72) & (rr <= 0.96)])
+        mid_px.append(patch[eye_mask & (rr >= 0.42) & (rr <= 0.74)])
+        inner_px.append(patch[eye_mask & (rr >= 0.28) & (rr <= 0.46)])
+        core_px.append(patch[eye_mask & (rr <= 0.26)])
+        sclera_px.append(patch[eye_mask & (rr >= 1.05)])
+
+        # Catchlight peak inside inner-upper iris disk (avoid sclera/eyelid edge)
+        iris_win = eye_mask & (rr <= 0.72) & ((yy - cy) <= 0.10 * rad)
+        if np.any(iris_win):
+            masked_l = np.where(iris_win, pluma, -1.0)
+            py_m, px_m = np.unravel_index(int(np.argmax(masked_l)), masked_l.shape)
+            max_l = float(masked_l[py_m, px_m])
+            if max_l > 95.0:
+                hl_offsets.append(((x0 + px_m - cx) / rad, (y0 + py_m - cy) / rad))
+                hl_lumas.append(max_l)
+
+    limbal_rgb = _robust_rgb_median(np.vstack([p for p in limbal_px if len(p)]), lo_p=5, hi_p=42, fallback=np.array([18, 12, 11], np.float32))
+    mid_rgb = _robust_rgb_median(np.vstack([p for p in mid_px if len(p)]), lo_p=15, hi_p=70, fallback=np.array([44, 28, 22], np.float32))
+    inner_rgb = _robust_rgb_median(np.vstack([p for p in inner_px if len(p)]), lo_p=15, hi_p=72, fallback=np.array([54, 34, 26], np.float32))
+
+    # Preserve rich natural dark irises; only lift extreme crushed shadows (<28 luma)
+    mid_l = float(mid_rgb @ np.array([0.299, 0.587, 0.114]))
+    if mid_l < 28.0:
+        mid_rgb = np.clip(mid_rgb * (28.0 / max(mid_l, 10.0)), 0, 255)
+        mid_l = 28.0
+    inner_l = float(inner_rgb @ np.array([0.299, 0.587, 0.114]))
+    if inner_l < mid_l * 1.04:
+        inner_rgb = np.clip(mid_rgb * np.array([1.12, 1.09, 1.05], np.float32), 0, 255)
+    limbal_rgb = np.clip(np.minimum(limbal_rgb, mid_rgb * 0.52), 8.0, 62.0)
+
+    sc_all = np.vstack([p for p in sclera_px if len(p)]) if any(len(p) for p in sclera_px) else np.empty((0, 3), np.float32)
+    sc_luma = float(np.percentile(sc_all @ np.array([0.299, 0.587, 0.114]), 75)) if len(sc_all) >= 6 else 185.0
+
+    # Estimate pupil size fraction from core vs mid luma contrast
+    core_all = np.vstack([p for p in core_px if len(p)]) if any(len(p) for p in core_px) else np.empty((0, 3), np.float32)
+    pupil_ratio = 0.40
+    if len(core_all) >= 4:
+        core_l = float(np.percentile(core_all @ np.array([0.299, 0.587, 0.114]), 25))
+        if core_l < mid_l * 0.75:
+            pupil_ratio = 0.39
+
+    hl_xy = tuple(np.mean(hl_offsets, axis=0).tolist()) if hl_offsets else (-0.24, -0.26)
+    hl_peak = float(np.mean(hl_lumas)) if hl_lumas else 220.0
+
+    return dict(
+        limbal_rgb=limbal_rgb.round(1).tolist(),
+        iris_mid_rgb=mid_rgb.round(1).tolist(),
+        iris_inner_rgb=inner_rgb.round(1).tolist(),
+        pupil_ratio=float(pupil_ratio),
+        iris_width_ratio=float(np.mean(width_ratios)),
+        iris_height_ratio=float(np.mean(height_ratios)),
+        iris_vert_offset=float(np.mean(v_offsets)),
+        catchlight=dict(x=float(hl_xy[0]), y=float(hl_xy[1]), peak_luma=hl_peak),
+        sclera_luma=sc_luma,
+    )
+
+
+def _calibrate_uv_circle(tpl_eye_path=None, size=512):
+    """Return iris UV (cx, cy, radius) calibrated from live/template eye texture."""
+    # Measured from v3_tpl_pupil_live.png (cx=255.5, cy=255.5, iris B>128 R=154px at 512x512)
+    cx, cy, radius = (size - 1) * 0.5, (size - 1) * 0.5, 155.0 * (size / 512.0)
+    if tpl_eye_path and Path(tpl_eye_path).exists():
+        im = cv2.imread(str(tpl_eye_path), cv2.IMREAD_UNCHANGED)
+        if im is not None and im.shape[0] == im.shape[1]:
+            scale = size / float(im.shape[0])
+            b = im[..., 0]
+            # For pupil_live channel-packed UV: B>128 isolates core iris disk cleanly
+            ys, xs = np.where(b > 128)
+            if len(xs) > 50 and (xs.max() - xs.min()) < im.shape[1] * 0.90:
+                cx = 0.5 * (xs.min() + xs.max()) * scale
+                cy = 0.5 * (ys.min() + ys.max()) * scale
+                radius = 0.25 * ((xs.max() - xs.min()) + (ys.max() - ys.min())) * scale
+    return float(cx), float(cy), float(radius)
+
+
+def synthesize_eye_under(eye_profile, out_under_png, tpl_live_path=None, size=512, g_max=0.14):
+    """Synthesize HS2 channel-packed EyeUnder (R=iris mask/stroma/limbal, G=lower glow, B=alpha)."""
+    cx, cy, radius = _calibrate_uv_circle(tpl_live_path, size=size)
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+    dx, dy = xx - cx, yy - cy
+    rn = np.hypot(dx, dy) / max(radius, 1.0)
+    theta = np.arctan2(dy, dx)
+
+    b_mask = np.clip((1.015 - rn) / 0.055, 0.0, 1.0)
+    pr_r = float(eye_profile.get('pupil_ratio', 0.39))
+
+    rng = np.random.default_rng(42)
+    fibers = np.zeros_like(theta, dtype=np.float32)
+    for freq, amp in ((18, 0.34), (37, 0.28), (71, 0.22), (113, 0.16)):
+        phase = float(rng.uniform(0, 2 * np.pi))
+        fibers += amp * np.sin(freq * theta + phase + 1.8 * rn)
+
+    stroma_zone = np.clip((rn - pr_r * 1.04) / 0.14, 0.0, 1.0) * np.clip((0.90 - rn) / 0.12, 0.0, 1.0)
+    limbal_atten = 1.0 - 0.48 * np.clip((rn - 0.78) / 0.18, 0.0, 1.0)
+    pupil_core = np.clip((pr_r + 0.04 - rn) / 0.075, 0.0, 1.0)
+    lid_ao = np.clip((-dy / max(radius, 1.0) - 0.18) / 0.70, 0.0, 1.0)
+
+    r_mask = (0.92 + 0.08 * fibers * stroma_zone) * limbal_atten
+    r_mask = r_mask * (1.0 - pupil_core) + 0.04 * pupil_core
+    r_mask *= (1.0 - 0.18 * lid_ao)
+    r_mask = np.clip(r_mask, 0.0, 1.0) * b_mask
+
+    lower_arc = np.clip((dy / max(radius, 1.0) - 0.05) / 0.55, 0.0, 1.0) * np.clip((rn - 0.36) / 0.22, 0.0, 1.0) * np.clip((0.90 - rn) / 0.16, 0.0, 1.0)
+    g_shine = g_max * lower_arc * (0.65 + 0.35 * np.clip(0.5 + 0.5 * fibers, 0.0, 1.0))
+
+    under_rgba = np.zeros((size, size, 4), dtype=np.uint8)
+    under_rgba[..., 0] = np.round(r_mask * 255.0).astype(np.uint8)
+    under_rgba[..., 1] = np.round(g_shine * 255.0).astype(np.uint8)
+    under_rgba[..., 2] = np.round(b_mask * 255.0).astype(np.uint8)
+    under_rgba[..., 3] = 255
+    Image.fromarray(under_rgba, 'RGBA').save(out_under_png)
+    return out_under_png
+
+
+def synthesize_eye_textures(eye_profile, out_under_png, out_over_png=None, tpl_live_path=None, size=512, over_alpha=246, bake_catchlight=True):
+    """Synthesize photoreal EyeUnder (used live via ChaShader.PupilTex) and optional preview iris swatch."""
+    synthesize_eye_under(eye_profile, out_under_png, tpl_live_path=tpl_live_path, size=size, g_max=0.14)
+    if out_over_png is None:
+        return out_under_png, None
+
+    cx, cy, radius = _calibrate_uv_circle(tpl_live_path, size=size)
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+    dx, dy = xx - cx, yy - cy
+    rn = np.hypot(dx, dy) / max(radius, 1.0)
+    theta = np.arctan2(dy, dx)
+
+    rng = np.random.default_rng(42)
+    limbal = np.array(eye_profile['limbal_rgb'], dtype=np.float32)
+    mid = np.array(eye_profile['iris_mid_rgb'], dtype=np.float32)
+    inner = np.array(eye_profile['iris_inner_rgb'], dtype=np.float32)
+    pr_r = float(eye_profile['pupil_ratio'])
+
+    fibers = np.zeros_like(theta, dtype=np.float32)
+    for freq, amp in ((18, 0.34), (37, 0.28), (71, 0.22), (113, 0.16)):
+        phase = float(rng.uniform(0, 2 * np.pi))
+        fibers += amp * np.sin(freq * theta + phase + 1.8 * rn)
+    stroma_zone = np.clip((rn - pr_r * 1.04) / 0.14, 0.0, 1.0) * np.clip((0.92 - rn) / 0.12, 0.0, 1.0)
+    fiber_mod = 1.0 + 0.16 * fibers * stroma_zone
+
+    w_limbal = np.clip((rn - 0.78) / 0.16, 0.0, 1.0)
+    w_inner = np.clip((0.58 - rn) / 0.22, 0.0, 1.0)
+    base_rgb = inner[None, None, :] * w_inner[..., None] + mid[None, None, :] * (1.0 - w_inner[..., None])
+    iris_rgb = base_rgb * (1.0 - w_limbal[..., None]) + limbal[None, None, :] * w_limbal[..., None]
+    iris_rgb = np.clip(iris_rgb * fiber_mod[..., None], 0.0, 255.0)
+    lower_arc = np.clip((dy / max(radius, 1.0) - 0.05) / 0.55, 0.0, 1.0) * np.clip((rn - 0.36) / 0.22, 0.0, 1.0) * np.clip((0.90 - rn) / 0.16, 0.0, 1.0)
+    iris_rgb += lower_arc[..., None] * np.array([9.0, 6.0, 4.0], dtype=np.float32)
+
+    pupil_core = np.clip((pr_r + 0.045 - rn) / 0.075, 0.0, 1.0)
+    iris_rgb = iris_rgb * (1.0 - pupil_core[..., None]) + np.array([10.0, 9.0, 10.0], np.float32)[None, None, :] * pupil_core[..., None]
+    lid_ao = np.clip((-dy / max(radius, 1.0) - 0.14) / 0.70, 0.0, 1.0)
+    iris_rgb *= (1.0 - 0.28 * lid_ao[..., None])
+
+    if bake_catchlight:
+        cl = eye_profile.get('catchlight', {})
+        clx = float(np.clip(cl.get('x', -0.26), -0.38, 0.38))
+        cly = float(np.clip(cl.get('y', -0.24), -0.36, -0.08))
+        if abs(clx) < 0.08:
+            clx = -0.26
+        hlx, hly = cx + clx * radius, cy + cly * radius
+        d_hl = np.hypot(xx - hlx, yy - hly) / max(0.065 * radius, 1.0)
+        hl_dot = np.exp(-2.1 * (d_hl ** 2))
+        hl_sub = np.exp(-3.0 * ((np.hypot(xx - (cx - 0.65 * (hlx - cx)), yy - (cy + 0.28 * radius)) / max(0.036 * radius, 1.0)) ** 2))
+        spec = np.clip(0.90 * hl_dot + 0.28 * hl_sub, 0.0, 0.92)[..., None]
+        iris_rgb = iris_rgb * (1.0 - spec) + np.array([252.0, 250.0, 248.0], np.float32) * spec
+
+    alp = np.clip((1.01 - rn) / 0.055, 0.0, 1.0) * float(over_alpha)
+    over_rgba = np.zeros((size, size, 4), dtype=np.uint8)
+    over_rgba[..., :3] = np.round(np.clip(iris_rgb, 0.0, 255.0)).astype(np.uint8)
+    over_rgba[..., 3] = np.round(np.clip(alp, 0.0, 255.0)).astype(np.uint8)
+    Image.fromarray(over_rgba, 'RGBA').save(out_over_png)
+    return out_under_png, out_over_png
+
+
+def _crop_eyes_rgb(rgb):
+    aligned = identity._align_512(rgb)
+    if aligned is None:
+        return None
+    return aligned[192:268, 138:374]
+
+
+def eye_focus_score(target_rgb, cand_rgb, target_prof, emb_t):
+    """Measure eye likeness using aligned ocular gradient/patch + Dual-Identity + iris proportion."""
+    emb_c = identity.dual_embedding(cand_rgb)
+    ds = identity.dual_similarity(emb_c, emb_t)
+    reg = identity.regional_scores(target_rgb, cand_rgb)
+    if ds is None or reg is None:
+        return -10.0, dict(sface=0.0, arcface=0.0, ensemble=0.0), 0.0
+
+    # Periocular patch structural cosine & iris coverage penalty
+    ec = _crop_eyes_rgb(cand_rgb)
+    et = _crop_eyes_rgb(target_rgb)
+    luma_corr = 0.0
+    if ec is not None and et is not None:
+        eg_t = cv2.cvtColor(et, cv2.COLOR_RGB2GRAY).astype(np.float32)
+        eg_c = cv2.cvtColor(ec, cv2.COLOR_RGB2GRAY).astype(np.float32)
+        eg_t = (eg_t - eg_t.mean()) / max(float(eg_t.std()), 1.0)
+        eg_c = (eg_c - eg_c.mean()) / max(float(eg_c.std()), 1.0)
+        luma_corr = float(np.mean(eg_t * eg_c))
+
+    size_pen = 0.0
+    try:
+        cp = extract_eye_profile(cand_rgb)
+        size_pen = (
+            abs(cp['iris_width_ratio'] - target_prof['iris_width_ratio']) * 1.4
+            + abs(cp['iris_vert_offset'] - target_prof['iris_vert_offset']) * 0.9
+        )
+    except ValueError:
+        size_pen = 0.25
+
+    eye_reg = float(reg['eyes'])
+    obj = (
+        0.72 * float(ds['ensemble'])
+        + 0.18 * eye_reg
+        + 0.10 * luma_corr
+        - 0.10 * size_pen
+    )
+    return obj, ds, eye_reg
+
+
+def optimize_eyes_live(
+    target_rgb,
+    init_sliders,
+    init_abmx,
+    init_ap,
+    s0,
+    render_fn,
+    apply_abmx_fn,
+    out_dir,
+    eval_hair_ap=None,
+    freeze_bones=True,
+):
+    """Photo-driven Eye & Gaze optimization evaluated with target hair framing & locked bones."""
+    import json
+    import shutil
+    import time
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    prof = extract_eye_profile(target_rgb)
+    emb_t = identity.dual_embedding(target_rgb)
+
+    hair_keys = {'hairBackId', 'hairFrontId', 'hairSideId', 'hairColor', 'hairSmoothness', 'hairMetallic', 'hairSpecular',
+                 'hairFrontPos', 'hairFrontRot', 'hairSidePos', 'hairSideRot'}
+    def _nohair(ap):
+        return {k: v for k, v in ap.items() if k not in hair_keys}
+
+    tpl_live = out_dir.parent / 'v3_tpl_pupil_live.png'
+    if not tpl_live.exists():
+        from tools.client import WORK
+        tpl_live = WORK / 'v3_tpl_pupil_live.png'
+
+    under_rich = out_dir / 'v3_eye_under_rich.png'
+    under_crisp = out_dir / 'v3_eye_under_crisp.png'
+    preview_over = out_dir / 'v3_eye_over.png'
+    synthesize_eye_textures(prof, under_rich, preview_over, tpl_live_path=tpl_live, size=512, bake_catchlight=True)
+    synthesize_eye_under(prof, under_crisp, tpl_live_path=tpl_live, size=512, g_max=0.04)
+
+    best_s = init_sliders.copy()
+    best_ab = {k: v.copy() for k, v in init_abmx.items()}
+    best_ap = dict(init_ap)
+    if eval_hair_ap:
+        full_seed = dict(best_ap)
+        for hk in hair_keys:
+            if hk in eval_hair_ap:
+                full_seed[hk] = eval_hair_ap[hk]
+        appearance.set_appear(full_seed)
+        time.sleep(0.55)
+        apply_abmx_fn(best_ab)
+
+    pw_init = float(np.clip(best_ap.get('pupilW', 0.62), 0.56, 0.72))
+    py_init = float(np.clip(best_ap.get('pupilY', 0.53), 0.45, 0.58))
+    cl = prof['catchlight']
+    hl_photo = [
+        float(np.clip(0.50 + cl['x'] * 0.25, 0.36, 0.64)),
+        float(np.clip(0.50 - cl['y'] * 0.25, 0.36, 0.64)),
+        0.50,
+        0.50,
+    ]
+    sclera_tint = float(np.clip(0.95 + (prof['sclera_luma'] - 185.0) / 1400.0, 0.94, 0.99))
+
+    eval_idx = [0]
+    cur_u = ['UNSET']
+    history = []
+
+    def evaluate_state(tag, s_val, ab_val, ap_val, u_png):
+        eval_idx[0] += 1
+        u_str = str(u_png) if u_png is not None else None
+        if cur_u[0] != u_str:
+            face_overlay.set_overlay(None, 'eyeover')
+            face_overlay.set_overlay(u_png, mode='eyeunder')
+            cur_u[0] = u_str
+        appearance.set_appear(_nohair(ap_val))
+        if not freeze_bones:
+            apply_abmx_fn(ab_val)
+        p = render_fn(f'v3e_{eval_idx[0]}_{tag}', s_val, 0.16)
+        rr = image(p)
+        obj, ds, eye_reg = eye_focus_score(target_rgb, rr, prof, emb_t)
+        history.append(dict(
+            tag=tag, path=str(p), obj=float(obj), ens=float(ds['ensemble']),
+            arc=float(ds['arcface']), eye_reg=float(eye_reg),
+            u_png=u_str, ap=dict(_nohair(ap_val)), sliders=s_val.tolist(),
+        ))
+        return obj, ds, eye_reg
+
+    def _accept(o, ds, cur_best_obj, cur_best_ds, margin=0.0005):
+        if float(ds['ensemble']) < float(cur_best_ds['ensemble']) - 0.0004:
+            return False
+        return o > cur_best_obj + margin
+
+    init_obj, init_ds, init_ereg = evaluate_state('init_v2', best_s, best_ab, best_ap, None)
+    best_obj = init_obj
+    best_ds = dict(init_ds)
+    best_ereg = init_ereg
+    best_u = None
+    chosen_mode = 'init_v2'
+
+    # 1. Compare EyeUnder variants & calibrated pupilColor gains (1.15..1.75x compensate HS2 lighting)
+    base_mid = np.array(prof['iris_mid_rgb'], dtype=np.float32) / 255.0
+    for mtag, up in (('u_rich', under_rich), ('u_crisp', under_crisp)):
+        for g in (1.15, 1.35, 1.55, 1.75):
+            pc = np.clip(base_mid * g, 0.16, 0.92)
+            pc = [round(float(x), 4) for x in pc] + [1.0]
+            cand_ap = dict(best_ap)
+            cand_ap.update(dict(
+                pupilId=2, pupilColor=pc, pupilW=pw_init, pupilH=round(pw_init * 0.96, 4),
+                pupilY=py_init, pupilEmission=0.0, blackId=0, blackColor=[0.04, 0.03, 0.03, 1.0],
+                blackW=0.52, blackH=0.52, whiteColor=[sclera_tint, sclera_tint, sclera_tint, 1.0],
+            ))
+            o, ds, er = evaluate_state(f'{mtag}_g{int(g*100)}', best_s, best_ab, cand_ap, up)
+            if _accept(o, ds, best_obj, best_ds, margin=0.0004):
+                best_obj, best_ds, best_ereg = o, ds, er
+                best_ap = cand_ap
+                best_u = up
+                chosen_mode = f'{mtag}_g{int(g*100)}'
+
+    changes = [f'mode={chosen_mode}']
+
+    # 2. Coordinate sweeps for natural eye parameters
+    ap_sweeps = [
+        ('blackW', [(f'{bw:.2f}', dict(blackW=bw, blackH=bw)) for bw in [0.44, 0.52, 0.58]]),
+        ('pupilW', [(f'{pw:.2f}', dict(pupilW=pw, pupilH=round(pw * 0.96, 4))) for pw in [0.58, 0.62, 0.66, 0.70]]),
+        ('pupilY', [(f'{py:.2f}', dict(pupilY=py)) for py in [0.49, 0.53, 0.57]]),
+        ('hlId', [(str(hid), dict(hlId=hid)) for hid in [6, 7, 13, 20, 44]]),
+        ('hlLayout', [('photo', dict(hlLayout=hl_photo)), ('center', dict(hlLayout=[0.5, 0.5, 0.5, 0.5]))]),
+        ('whiteShadow', [(f'{ws:.2f}', dict(whiteShadowScale=ws)) for ws in [0.16, 0.22, 0.28]]),
+        ('eyelashes', [(str(el), dict(eyelashesId=el)) for el in [6, 3, 5]]),
+        ('crease', [(f'{sid}_{a:.2f}', dict(eyeshadowId=sid, eyeshadowColor=[0.32, 0.22, 0.20, a])) for sid, a in [(0, 0.0), (1, 0.08), (24, 0.08)]]),
+    ]
+    for gname, cands in ap_sweeps:
+        picked = None
+        for tag, upd in cands:
+            cand = dict(best_ap)
+            cand.update(upd)
+            if all(cand.get(k) == best_ap.get(k) for k in upd):
+                continue
+            o, ds, er = evaluate_state(f'{gname}_{tag}'.replace('.', ''), best_s, best_ab, cand, best_u)
+            if _accept(o, ds, best_obj, best_ds, margin=0.0008):
+                best_obj, best_ds, best_ereg = o, ds, er
+                best_ap = cand
+                picked = f'{gname}={tag}'
+        if picked:
+            changes.append(picked)
+
+    # 3. Optional micro eyelid slider pass ONLY when bones are unlocked (max delta +/-0.05)
+    if not freeze_bones:
+        for idx in [23, 24, 26, 28, 29, 30]:
+            lo = max(0.04, float(init_sliders[idx]) - 0.05, float(s0[idx]) - 0.30)
+            hi = min(0.96, float(init_sliders[idx]) + 0.05, float(s0[idx]) + 0.30)
+            for sgn in (+1.0, -1.0):
+                nv = float(np.clip(best_s[idx] + sgn * 0.025, lo, hi))
+                if abs(nv - float(best_s[idx])) < 1e-4:
+                    continue
+                cs = best_s.copy()
+                cs[idx] = nv
+                o, ds, er = evaluate_state(f's{idx}', cs, best_ab, best_ap, best_u)
+                if _accept(o, ds, best_obj, best_ds, margin=0.0010):
+                    best_obj, best_ds, best_ereg, best_s = o, ds, er, cs
+                    changes.append(f's{idx}{"+" if sgn > 0 else "-"}')
+                    break
+
+    # Save Top-9 distinct eye candidates for UI Eye 9-Grid
+    grid_dir = out_dir / 'eye_grid'
+    grid_dir.mkdir(parents=True, exist_ok=True)
+    seen_tags = set()
+    top9 = []
+    for item in sorted(history, key=lambda x: x['obj'], reverse=True):
+        if item['tag'] in seen_tags:
+            continue
+        seen_tags.add(item['tag'])
+        idx_g = len(top9)
+        dst = grid_dir / f'{idx_g}.png'
+        shutil.copyfile(item['path'], dst)
+        rec = dict(item)
+        rec['path'] = str(dst)
+        rec['rank'] = idx_g
+        top9.append(rec)
+        if len(top9) >= 9:
+            break
+    (grid_dir / 'grid.json').write_text(json.dumps(top9, ensure_ascii=False, indent=2), encoding='utf8')
+
+    return best_s, best_ab, best_ap, best_u, None, dict(
+        profile=prof,
+        init_obj=float(init_obj),
+        best_obj=float(best_obj),
+        init_ds=init_ds,
+        best_ds=best_ds,
+        init_eye_reg=float(init_ereg),
+        best_eye_reg=float(best_ereg),
+        evals=eval_idx[0],
+        changes=changes,
+        grid_count=len(top9),
+    )

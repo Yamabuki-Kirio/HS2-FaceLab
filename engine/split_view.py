@@ -10,7 +10,7 @@ from .vision import detectors, image
 
 
 @functools.lru_cache(maxsize=64)
-def _aligned_rgb(path_str, mtime_ns, size, zoom_eyes):
+def _aligned_rgb(path_str, mtime_ns, size, zoom_mode):
     rgb = image(Path(path_str))
     res = detectors()[1].process(rgb).multi_face_landmarks or []
     if len(res) != 1:
@@ -23,8 +23,10 @@ def _aligned_rgb(path_str, mtime_ns, size, zoom_eyes):
     pts = np.array([(q.x * rgb.shape[1], q.y * rgb.shape[0]) for q in lm], dtype=np.float32)
     src = np.array([pts[468], pts[473]], dtype=np.float32)
     s = size / 512.0
-    if zoom_eyes:
+    if zoom_mode in (True, 'eyes', '眼部'):
         dst = np.array([[166.0 * s, 275.0 * s], [346.0 * s, 275.0 * s]], dtype=np.float32)
+    elif zoom_mode in ('nose_mouth', '鼻唇'):
+        dst = np.array([[176.0 * s, 108.0 * s], [336.0 * s, 108.0 * s]], dtype=np.float32)
     else:
         dst = np.array([[196.0 * s, 230.0 * s], [316.0 * s, 230.0 * s]], dtype=np.float32)
     M, _ = cv2.estimateAffinePartial2D(src, dst)
@@ -38,7 +40,8 @@ def aligned_pixmap(path, size=512, zoom_eyes=False):
     p = Path(path)
     if not p.exists():
         return None
-    arr = _aligned_rgb(str(p.resolve()), p.stat().st_mtime_ns, int(size), bool(zoom_eyes))
+    mode = zoom_eyes if isinstance(zoom_eyes, str) else bool(zoom_eyes)
+    arr = _aligned_rgb(str(p.resolve()), p.stat().st_mtime_ns, int(size), mode)
     h, w, _ = arr.shape
     qimg = QImage(arr.data, w, h, w * 3, QImage.Format_RGB888).copy()
     return QPixmap.fromImage(qimg)

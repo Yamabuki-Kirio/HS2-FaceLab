@@ -5,8 +5,8 @@ if sys.stdout is None:sys.stdout=sys.stderr
 from PyQt5.QtCore import Qt,QThread,pyqtSignal,QSize,QLockFile
 from PyQt5.QtGui import QPixmap,QIcon
 from PyQt5.QtWidgets import (QApplication,QWidget,QHBoxLayout,QVBoxLayout,QGridLayout,QLabel,
-    QPushButton,QToolButton,QFileDialog,QMessageBox,QCheckBox,QComboBox,QSizePolicy)
-from engine.project import Project,WORK,PROJECTS,validate
+    QPushButton,QToolButton,QFileDialog,QMessageBox,QCheckBox,QComboBox,QSizePolicy,QSlider,QInputDialog)
+from engine.project import Project,WORK,PROJECTS,validate,memory
 from engine.maker import request
 from engine.regions import GROUPS
 from engine.split_view import SplitTile,aligned_pixmap
@@ -90,8 +90,17 @@ class Window(QWidget):
         top.addWidget(self.title)
         top.addStretch()
         self.zoom=QCheckBox('放大眼部')
-        self.zoom.toggled.connect(self.refresh)
+        self.zoom.toggled.connect(self._on_zoom_chk)
         top.addWidget(self.zoom)
+        self.zoomRegion=QComboBox()
+        self.zoomRegion.addItems(['全脸','眼部','鼻唇'])
+        self.zoomRegion.currentIndexChanged.connect(self._on_zoom_region)
+        top.addWidget(self.zoomRegion)
+        self.angleBox=QComboBox()
+        self.angleBox.addItems(['0° 正脸','+25° 右侧','-25° 左侧','+58° 大侧'])
+        self.angleBox.currentIndexChanged.connect(self.refresh)
+        top.addWidget(self.angleBox)
+        self.angleBtn=self.btn(top,'多角度预拍',self.capture_angles)
         self.hoverSplit=QCheckBox('悬停半脸对比')
         self.hoverSplit.setChecked(True)
         self.hoverSplit.setToolTip('鼠标悬停到候选格上时，显示 1:1 瞳距对齐的左照片/右模型对比（左右滑动控制分界线）')
@@ -130,7 +139,47 @@ class Window(QWidget):
         self.actions.append(self.brown)
         left.addWidget(self.brown)
         self.btn(left,'生成新项目',self.start,True)
-        left.addSpacing(12)
+        self.v3AutoBtn=self.btn(left,'一键 V3 全自动',self.v3_auto,True)
+        left.addSpacing(8)
+        left.addWidget(QLabel('V3 专项与阶段控制'))
+        v3g=QGridLayout()
+        left.addLayout(v3g)
+        self.v3EyeBtn=self.btn_grid(v3g,'眼神专调',self.v3_eyes,0,0)
+        self.v3HairBtn=self.btn_grid(v3g,'头型发型',self.v3_hair,0,1)
+        self.v3BrowBtn=self.btn_grid(v3g,'眉毛专调',self.v3_brows,1,0)
+        self.v3OverlayBtn=self.btn_grid(v3g,'分区贴图',self.v3_overlay,1,1)
+        tg=QGridLayout()
+        left.addLayout(tg)
+        self.v3Toggles={}
+        for k,(key,lbl,default_on) in enumerate([
+            ('bones_locked','锁定骨相',True),
+            ('eyes','眼神',True),
+            ('hair','发型',True),
+            ('brows','眉毛',True),
+            ('overlay','分区贴图',True),
+        ]):
+            cb=QCheckBox(lbl)
+            cb.setChecked(default_on)
+            cb.toggled.connect(self._save_v3_ui_opts)
+            self.v3Toggles[key]=cb
+            tg.addWidget(cb,k//3,k%3)
+            self.actions.append(cb)
+        self.v3RollbackBtn=self.btn(left,'回退 V3 阶段',self.v3_rollback)
+        left.addWidget(QLabel('分区贴图强度 (皮肤/眼周/唇/去阴影)'))
+        self.ovSliders={}
+        for key,lbl,val in [('skin','皮肤',58),('eye','眼周',80),('lip','唇部',62),('shadow_lift','去阴影',64)]:
+            row=QHBoxLayout()
+            row.addWidget(QLabel(lbl))
+            sl=QSlider(Qt.Horizontal)
+            sl.setRange(0,100)
+            sl.setValue(val)
+            sl.sliderReleased.connect(self._save_v3_ui_opts)
+            row.addWidget(sl,1)
+            left.addLayout(row)
+            self.ovSliders[key]=sl
+            self.actions.append(sl)
+        self.bodyMergeBtn=self.btn(left,'身材融合导出 (BodyLab)',self.merge_body_dialog)
+        left.addSpacing(8)
         left.addWidget(QLabel('历史轮次'))
         self.history=QComboBox()
         self.history.activated.connect(self.jump)
@@ -199,6 +248,45 @@ class Window(QWidget):
         layout.addWidget(b)
         self.actions.append(b)
         return b
+    def btn_grid(self,grid,text,fn,row,col):
+        b=QPushButton(text)
+        b.clicked.connect(lambda:fn())
+        grid.addWidget(b,row,col)
+        self.actions.append(b)
+        return b
+    def _on_zoom_chk(self,checked):
+        self.zoomRegion.blockSignals(True)
+        if checked and self.zoomRegion.currentText()=='全脸':
+            self.zoomRegion.setCurrentText('眼部')
+        elif not checked and self.zoomRegion.currentText()!='全脸':
+            self.zoomRegion.setCurrentText('全脸')
+        self.zoomRegion.blockSignals(False)
+        self.refresh()
+    def _on_zoom_region(self):
+        txt=self.zoomRegion.currentText()
+        self.zoom.blockSignals(True)
+        self.zoom.setChecked(txt!='全脸')
+        self.zoom.blockSignals(False)
+        self.refresh()
+    def _v3_toggles_dict(self):
+        return {k:cb.isChecked() for k,cb in self.v3Toggles.items()}
+    def _v3_weights_dict(self):
+        return {k:round(sl.value()/100.0,2) for k,sl in self.ovSliders.items()}
+    def _save_v3_ui_opts(self):
+        if self.p and (self.p.folder/'v3_state.json').exists():
+            self.p.set_v3_toggles(self._v3_toggles_dict())
+            self.p.set_v3_weights(self._v3_weights_dict())
+    def _sync_v3_controls(self):
+        if not self.p:return
+        st=self.p.v3_state()
+        for k,cb in self.v3Toggles.items():
+            cb.blockSignals(True)
+            cb.setChecked(bool(st['toggles'].get(k,True)))
+            cb.blockSignals(False)
+        for k,sl in self.ovSliders.items():
+            sl.blockSignals(True)
+            sl.setValue(int(round(float(st['weights'].get(k,0.6))*100)))
+            sl.blockSignals(False)
     def warn(self,e):
         QMessageBox.warning(self,'FaceLab',str(e)[:500])
     def review(self):
@@ -238,6 +326,11 @@ class Window(QWidget):
         self.zoom.setChecked(bool(p.current and p.current.get('focus') in DETAILS))
         self.manual.setChecked(p.data['manual'])
         self.brown.setChecked(bool(p.data.get('eye_template') or p.data.get('brown')))
+        try:
+            WORK.mkdir(parents=True,exist_ok=True)
+            (WORK/'last_project.txt').write_text(str(p.folder),encoding='utf8')
+        except OSError:pass
+        self._sync_v3_controls()
         if p.current:self.options()
         self.refresh()
     def start(self):
@@ -261,6 +354,42 @@ class Window(QWidget):
         self.run(lambda:self.p.advance_deep_refine())
     def overlay(self):
         self.run(lambda:self.p.advance_overlay())
+    def v3_auto(self):
+        if not self.p:
+            if not self.photo:return self.warn('请先选择照片')
+            try:self.attach(Project.create(self.photo,self.template,self.manual.isChecked()))
+            except Exception as e:return self.warn(e)
+        self.run(lambda:self.p.run_v3_auto(toggles=self._v3_toggles_dict(),weights=self._v3_weights_dict()) and None)
+    def v3_eyes(self):
+        self.run(lambda:self.p.advance_v3_eyes(freeze_bones=self.v3Toggles['bones_locked'].isChecked()) and None)
+    def v3_hair(self):
+        self.run(lambda:self.p.advance_v3_hair() and None)
+    def v3_brows(self):
+        self.run(lambda:self.p.advance_v3_brows() and None)
+    def v3_overlay(self):
+        self.run(lambda:self.p.advance_v3_regional_overlay(weights=self._v3_weights_dict()) and None)
+    def v3_rollback(self):
+        if not self.p:return
+        self.p.rollback_v3_stage()
+        self._sync_v3_controls()
+        self.refresh()
+    def capture_angles(self):
+        if not self.p or not self.p.current or not self.p.current.get('selected'):return
+        cid=self.p.current['selected'][0]
+        self.run(lambda:self.p.capture_multi_angles(cid) and None)
+    def merge_body_dialog(self,body_photo=None,height_cm=None,side_photo=None):
+        if not self.p or not self.p.current or not self.p.current.get('selected'):
+            return self.warn('请先在网格中单选一张 V3 人脸候选')
+        cid=self.p.current['selected'][0]
+        if body_photo is None:
+            f,_=QFileDialog.getOpenFileName(self,'选择正面身材照片','','照片 (*.png *.jpg *.jpeg *.webp *.bmp)')
+            if not f:return
+            body_photo=f
+        if height_cm is None:
+            h,ok=QInputDialog.getDouble(self,'目标身高','请输入真实身高（厘米）：',165.0,120.0,220.0,1)
+            if not ok:return
+            height_cm=h
+        self.run(lambda:self.p.merge_body(cid,body_photo,float(height_cm),side_photo=side_photo)[0])
     def only(self):
         part=self.part.currentText()
         self.zoom.setChecked(part in DETAILS)
@@ -345,26 +474,39 @@ class Window(QWidget):
             for k,h in enumerate(p.data['rounds']):
                 self.history.addItem('%02d   第 %d 轮 · %s · %.1f 秒'%(k+1,h['depth'],h.get('focus','全脸'),h['seconds']))
             self.history.setCurrentIndex(p.data['cursor'])
+        zoom_mode=self.zoomRegion.currentText()
+        angle_lbl=self.angleBox.currentText()
         if self.photo:
             ref=QPixmap(str(self.photo))
-            if self.zoom.isChecked() and p:
+            if zoom_mode!='全脸' and p:
                 try:
-                    if not hasattr(p,'eye_rect'):
-                        from engine.vision import detectors,image
-                        rgb=image(self.photo)
-                        lm=detectors()[1].process(rgb).multi_face_landmarks[0].landmark
-                        l,h=ref.width(),ref.height()
-                        cx=(lm[468].x+lm[473].x)*l/2
-                        cy=(lm[468].y+lm[473].y)*h/2
+                    from engine.vision import detectors,image
+                    rgb=image(self.photo)
+                    lm=detectors()[1].process(rgb).multi_face_landmarks[0].landmark
+                    l,h=ref.width(),ref.height()
+                    if zoom_mode=='鼻唇':
+                        cx=lm[2].x*l
+                        cy=(lm[2].y+lm[17].y)*h*0.5
                         span=(lm[473].x-lm[468].x)*l
-                        p.eye_rect=(int(cx-span*1.15),int(cy-span*.9),int(span*2.3),int(span*1.9))
-                    ref=ref.copy(*p.eye_rect)
+                        ref=ref.copy(int(cx-span*1.25),int(cy-span*1.15),int(span*2.5),int(span*2.3))
+                    else:
+                        if not hasattr(p,'eye_rect'):
+                            cx=(lm[468].x+lm[473].x)*l/2
+                            cy=(lm[468].y+lm[473].y)*h/2
+                            span=(lm[473].x-lm[468].x)*l
+                            p.eye_rect=(int(cx-span*1.15),int(cy-span*.9),int(span*2.3),int(span*1.9))
+                        ref=ref.copy(*p.eye_rect)
                 except (ValueError,TypeError,IndexError):pass
             self.ref.setPixmap(ref.scaled(255,255,Qt.KeepAspectRatio,Qt.SmoothTransformation))
         if idle and r:self.status.setText('已载入项目 · '+p.folder.name)
         self.title.setText(('第 %d 轮   /   已选 %d'%(r['depth'],len(r['selected']))) if r else 'HS2   /   正脸优选')
-        self.summary.setText(('眼部专调 · 深棕虹膜' if p.data.get('eye_template') else '人工对照' if p.data['manual'] else ('FDE + 渲染反馈' if p.data.get('calibrated') else 'FDE 初始预测'))+('   ·   %d MiB'%r['peakMiB'] if r['peakMiB'] else '') if r else '')
-        t_pix=aligned_pixmap(self.photo,512,self.zoom.isChecked()) if (self.photo and Path(self.photo).exists() and self.hoverSplit.isChecked()) else None
+        vram=memory()
+        vram_str=(' · %d MiB'%r['peakMiB']) if (r and r.get('peakMiB')) else ((' · GPU %d MiB'%vram) if vram else '')
+        cps=p.v3_state().get('checkpoints',[]) if p else []
+        cp_str=(' · V3:'+'→'.join(c['stage'] for c in cps)) if cps else ''
+        self.summary.setText((('眼部专调 · 深棕虹膜' if p.data.get('eye_template') else '人工对照' if p.data['manual'] else ('FDE + 渲染反馈' if p.data.get('calibrated') else 'FDE 初始预测'))+vram_str+cp_str) if p else '')
+        t_pix=aligned_pixmap(self.photo,512,zoom_mode) if (self.photo and Path(self.photo).exists() and self.hoverSplit.isChecked()) else None
+        angles_map=p.v3_state().get('angles',{}) if p else {}
         for k,t in enumerate(self.tiles):
             t.setEnabled(bool(idle and r))
             if not r:
@@ -375,10 +517,14 @@ class Window(QWidget):
                 continue
             i=r['ids'][k]
             p_img=p.preview(i)
+            if angle_lbl!='0° 正脸' and i in angles_map and angle_lbl in angles_map[i]:
+                ap_p=p.folder/angles_map[i][angle_lbl]
+                if ap_p.exists():p_img=ap_p
             pix=QPixmap(str(p_img))
-            if self.zoom.isChecked():pix=pix.copy(135,140,242,200)
+            if zoom_mode=='眼部':pix=pix.copy(135,140,242,200)
+            elif zoom_mode=='鼻唇':pix=pix.copy(165,245,182,165)
             t.setIcon(QIcon(pix))
-            c_pix=aligned_pixmap(p_img,512,self.zoom.isChecked()) if t_pix else None
+            c_pix=aligned_pixmap(p_img,512,zoom_mode) if (t_pix and angle_lbl=='0° 正脸') else None
             t.set_split_pixmaps(t_pix,c_pix,enabled=bool(t_pix and c_pix))
             t.setChecked(i in r['selected'])
             c=p.item(i)
@@ -403,6 +549,13 @@ class Window(QWidget):
         self.makeupBtn.setEnabled(bool(idle and r and len(r['selected'])==1))
         self.deepBtn.setEnabled(bool(idle and r and len(r['selected'])==1))
         self.overlayBtn.setEnabled(bool(idle and r and len(r['selected'])==1))
+        self.v3EyeBtn.setEnabled(bool(idle and r and len(r['selected'])==1))
+        self.v3HairBtn.setEnabled(bool(idle and r and len(r['selected'])==1))
+        self.v3BrowBtn.setEnabled(bool(idle and r and len(r['selected'])==1))
+        self.v3OverlayBtn.setEnabled(bool(idle and r and len(r['selected'])==1))
+        self.v3RollbackBtn.setEnabled(bool(idle and p and len(cps)>1))
+        self.angleBtn.setEnabled(bool(idle and r and len(r['selected'])==1))
+        self.bodyMergeBtn.setEnabled(bool(idle and r and len(r['selected'])==1))
         self.next.setEnabled(bool(idle and r and r['selected']))
         self.out.setEnabled(bool(idle and r and len(r['selected'])==1))
 
@@ -414,5 +567,10 @@ if __name__=='__main__':
     window=Window()
     if len(sys.argv)>1:
         window.attach(Project(Path(sys.argv[1])))
+    elif (WORK/'last_project.txt').exists():
+        lp=Path((WORK/'last_project.txt').read_text(encoding='utf8').strip())
+        if (lp/'project.json').exists():
+            try:window.attach(Project(lp))
+            except Exception:pass
     window.show()
     sys.exit(app.exec_())

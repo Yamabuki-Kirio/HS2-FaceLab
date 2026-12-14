@@ -43,6 +43,40 @@ public sealed partial class FaceLab {
         return new Vector4(float.Parse(p[0], Inv), float.Parse(p[1], Inv), float.Parse(p[2], Inv), float.Parse(p[3], Inv));
     }
 
+    static string FmtVec3(Vector3 v) {
+        return string.Format(Inv, "{0:R},{1:R},{2:R}", v.x, v.y, v.z);
+    }
+
+    static Vector3 ParseVec3(string s) {
+        var p = s.Split(',');
+        return new Vector3(float.Parse(p[0], Inv), float.Parse(p[1], Inv), float.Parse(p[2], Inv));
+    }
+
+    string HeadScale(ChaControl c, string[] args) {
+        var bc = c.GetComponent<BoneController>();
+        if (!bc) throw new Exception("ABMX controller unavailable");
+        if (args.Length > 1) {
+            if (args[1] == "reset") {
+                var mr = bc.GetModifier("cf_J_Head", BoneLocation.BodyTop);
+                if (mr != null) {
+                    mr.CoordinateModifiers[0].ScaleModifier = Vector3.one;
+                    bc.NeedsFullRefresh = true;
+                }
+            } else {
+                Vector3 v = ParseVec3(args[1]);
+                v.x = Mathf.Clamp(v.x, 0.82f, 1.18f);
+                v.y = Mathf.Clamp(v.y, 0.82f, 1.18f);
+                v.z = Mathf.Clamp(v.z, 0.82f, 1.18f);
+                var m = bc.GetOrAddModifier("cf_J_Head", BoneLocation.BodyTop);
+                m.CoordinateModifiers[0].ScaleModifier = v;
+                bc.NeedsFullRefresh = true;
+            }
+        }
+        var cur = bc.GetModifier("cf_J_Head", BoneLocation.BodyTop);
+        Vector3 s = cur != null ? cur.CoordinateModifiers[0].ScaleModifier : Vector3.one;
+        return FmtVec3(s);
+    }
+
     string FaceAbmx(ChaControl c, string[] args) {
         var bc = c.GetComponent<BoneController>();
         if (!bc) throw new Exception("ABMX controller unavailable");
@@ -169,6 +203,18 @@ public sealed partial class FaceLab {
         sb.AppendLine("hairFrontId=" + hp[1].id.ToString(Inv));
         sb.AppendLine("hairSideId=" + hp[2].id.ToString(Inv));
         sb.AppendLine("hairColor=" + FmtColor(hp[0].baseColor));
+        sb.AppendLine("hairSmoothness=" + hp[0].smoothness.ToString("R", Inv));
+        sb.AppendLine("hairMetallic=" + hp[0].metallic.ToString("R", Inv));
+        sb.AppendLine("hairSpecular=" + FmtColor(hp[0].specular));
+        ChaFileHair.PartsInfo.BundleInfo bi;
+        if (hp.Length > 1 && hp[1].dictBundle != null && hp[1].dictBundle.TryGetValue(0, out bi)) {
+            sb.AppendLine("hairFrontPos=" + FmtVec3(bi.moveRate));
+            sb.AppendLine("hairFrontRot=" + FmtVec3(bi.rotRate));
+        }
+        if (hp.Length > 2 && hp[2].dictBundle != null && hp[2].dictBundle.TryGetValue(0, out bi)) {
+            sb.AppendLine("hairSidePos=" + FmtVec3(bi.moveRate));
+            sb.AppendLine("hairSideRot=" + FmtVec3(bi.rotRate));
+        }
         sb.AppendLine("skinGloss=" + b.skinGlossPower.ToString("R", Inv));
         sb.AppendLine("skinMetallic=" + b.skinMetallicPower.ToString("R", Inv));
         Write("appear_out.txt", sb.ToString());
@@ -297,8 +343,46 @@ public sealed partial class FaceLab {
                 for (int i = 0; i < c.fileHair.parts.Length; i++) c.ChangeSettingHairColor(i, true, true, true);
             }
         }
+        if (kv.TryGetValue("hairSmoothness", out val)) {
+            float sm = Mathf.Clamp01(float.Parse(val, Inv));
+            for (int i = 0; i < c.fileHair.parts.Length; i++) {
+                c.fileHair.parts[i].smoothness = sm;
+                if (!hairChg) c.ChangeSettingHairSmoothness(i);
+            }
+        }
+        if (kv.TryGetValue("hairMetallic", out val)) {
+            float mt = Mathf.Clamp01(float.Parse(val, Inv));
+            for (int i = 0; i < c.fileHair.parts.Length; i++) {
+                c.fileHair.parts[i].metallic = mt;
+                if (!hairChg) c.ChangeSettingHairMetallic(i);
+            }
+        }
+        if (kv.TryGetValue("hairSpecular", out val)) {
+            Color sp = ParseColor(val);
+            for (int i = 0; i < c.fileHair.parts.Length; i++) {
+                c.fileHair.parts[i].specular = sp;
+                if (!hairChg) c.ChangeSettingHairSpecular(i);
+            }
+        }
         if (hairChg) {
             c.Reload(true, true, false, true, true);
+            for (int i = 0; i < c.fileHair.parts.Length; i++) {
+                c.ChangeSettingHairSmoothness(i);
+                c.ChangeSettingHairMetallic(i);
+                c.ChangeSettingHairSpecular(i);
+            }
+        }
+        if (kv.TryGetValue("hairFrontPos", out val) && c.fileHair.parts.Length > 1) {
+            c.SetHairCorrectPosValue(1, 0, ParseVec3(val), 0);
+        }
+        if (kv.TryGetValue("hairFrontRot", out val) && c.fileHair.parts.Length > 1) {
+            c.SetHairCorrectRotValue(1, 0, ParseVec3(val), 0);
+        }
+        if (kv.TryGetValue("hairSidePos", out val) && c.fileHair.parts.Length > 2) {
+            c.SetHairCorrectPosValue(2, 0, ParseVec3(val), 0);
+        }
+        if (kv.TryGetValue("hairSideRot", out val) && c.fileHair.parts.Length > 2) {
+            c.SetHairCorrectRotValue(2, 0, ParseVec3(val), 0);
         }
         if (restore != null) ForceEyesOpen(c);
         return AppearRead(c);

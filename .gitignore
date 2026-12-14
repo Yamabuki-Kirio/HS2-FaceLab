@@ -12,6 +12,7 @@ __pycache__/
 *.pdb
 models/*.onnx
 models/*.pb
+models/hair_db.json
 
 # Temp and OS files
 *.log

@@ -123,10 +123,31 @@ public sealed partial class FaceLab {
     string FaceOverlay(ChaControl c, string[] a) {
         var ctrl = c.GetComponent<KoiSkinOverlayController>();
         if (!ctrl) throw new Exception("KoiSkinOverlayController unavailable");
+        if (a.Length >= 2 && a[1] == "clearall") {
+            TexType[] allTypes = new[] {
+                TexType.FaceOver, TexType.FaceUnder,
+                TexType.EyeUnder, TexType.EyeOver,
+                TexType.EyeUnderL, TexType.EyeUnderR,
+                TexType.EyeOverL, TexType.EyeOverR,
+                TexType.EyebrowUnder, TexType.EyelineUnder,
+            };
+            foreach (TexType t in allTypes) ctrl.SetOverlayTex(null, t);
+            return "clearedall";
+        }
         TexType tt;
-        if (a[1] == "over") tt = TexType.FaceOver;
-        else if (a[1] == "under") tt = TexType.FaceUnder;
-        else throw new ArgumentException("faceoverlay <over|under> <name|clear>");
+        switch (a[1]) {
+            case "over": tt = TexType.FaceOver; break;
+            case "under": tt = TexType.FaceUnder; break;
+            case "eyeunder": tt = TexType.EyeUnder; break;
+            case "eyeover": tt = TexType.EyeOver; break;
+            case "eyeunder_l": tt = TexType.EyeUnderL; break;
+            case "eyeunder_r": tt = TexType.EyeUnderR; break;
+            case "eyeover_l": tt = TexType.EyeOverL; break;
+            case "eyeover_r": tt = TexType.EyeOverR; break;
+            case "eyebrow": tt = TexType.EyebrowUnder; break;
+            case "eyeline": tt = TexType.EyelineUnder; break;
+            default: throw new ArgumentException("faceoverlay <channel> <name|clear|clearall>");
+        }
         if (a[2] == "clear") {
             ctrl.SetOverlayTex(null, tt);
             return "cleared " + a[1];
@@ -134,5 +155,52 @@ public sealed partial class FaceLab {
         byte[] bytes = File.ReadAllBytes(P(SafeFile(a[2], ".png")));
         ctrl.SetOverlayTex(bytes, tt);
         return "applied " + a[1] + " " + bytes.Length;
+    }
+
+    static void DumpTexToPng(Texture src, string outPath) {
+        if (src == null) return;
+        int w = src.width, h = src.height;
+        var rt = RenderTexture.GetTemporary(w, h, 0, RenderTextureFormat.ARGB32);
+        var prev = RenderTexture.active;
+        Texture2D tex = null;
+        try {
+            Graphics.Blit(src, rt);
+            RenderTexture.active = rt;
+            tex = new Texture2D(w, h, TextureFormat.RGBA32, false);
+            tex.ReadPixels(new Rect(0, 0, w, h), 0, 0);
+            tex.Apply();
+            File.WriteAllBytes(outPath, tex.EncodeToPNG());
+        } finally {
+            RenderTexture.active = prev;
+            if (tex) Destroy(tex);
+            RenderTexture.ReleaseTemporary(rt);
+        }
+    }
+
+    string OverlayDump(ChaControl c, string[] a) {
+        var asm = typeof(KoiSkinOverlayController).Assembly;
+        string[] resMap = new[] {
+            "KoiSkinOverlayX.Resources.eye.png", "v3_tpl_eye.png",
+            "KoiSkinOverlayX.Resources.eyeline.png", "v3_tpl_eyeline.png",
+            "KoiSkinOverlayX.Resources.face.png", "v3_tpl_face.png",
+        };
+        int saved = 0;
+        for (int i = 0; i < resMap.Length; i += 2) {
+            using (var s = asm.GetManifestResourceStream(resMap[i])) {
+                if (s != null) {
+                    using (var fs = File.Create(P(resMap[i + 1]))) s.CopyTo(fs);
+                    saved++;
+                }
+            }
+        }
+        if (c.customTexCtrlFace != null && c.customTexCtrlFace.matDraw != null) {
+            Texture eb = c.customTexCtrlFace.matDraw.GetTexture(ChaShader.EyebrowTex);
+            if (eb != null) { DumpTexToPng(eb, P("v3_tpl_eyebrow.png")); saved++; }
+        }
+        if (c.cmpFace != null && c.cmpFace.targetCustom != null && c.cmpFace.targetCustom.rendEyes != null && c.cmpFace.targetCustom.rendEyes.Length > 0 && c.cmpFace.targetCustom.rendEyes[0] != null) {
+            Texture ep = c.cmpFace.targetCustom.rendEyes[0].material.GetTexture(ChaShader.PupilTex);
+            if (ep != null) { DumpTexToPng(ep, P("v3_tpl_pupil_live.png")); saved++; }
+        }
+        return "dumped=" + saved;
     }
 }

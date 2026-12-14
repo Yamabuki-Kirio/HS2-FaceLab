@@ -366,15 +366,52 @@ def run_pipeline(photo_path, template_path=None, out_dir=None, match_hair=True, 
     return out_dir
 
 
+def run_v3_pipeline(photo_path, template_path=None, out_dir=None, body_photo=None, height_cm=None, side_body=None, freeze_bones=True):
+    """Run full V3 pipeline (Bones -> Eyes -> Hair+HeadScale -> Eyebrows -> Regional Youthful UV -> Optional BodyLab)."""
+    from engine.project import Project
+    _wait_maker()
+    default_tpl = WORK / 'head1_base.png' if (WORK / 'head1_base.png').exists() else (WORK / 'head2_base.png')
+    tpl = Path(template_path) if template_path else default_tpl
+    out_dir = Path(out_dir) if out_dir else (WORK / 'v3_runs' / time.strftime('%Y%m%d-%H%M%S'))
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    proj = Project.create(photo_path, tpl, manual=False)
+    proj.report = lambda s: print('[V3 Auto]', s, flush=True)
+    pure_cid, ov_cid = proj.run_v3_auto(toggles={'bones_locked': freeze_bones})
+    card_pure = proj.export(pure_cid)
+    card_ov = proj.export(ov_cid)
+    shutil.copyfile(card_pure, out_dir / 'v3_card_pure.png')
+    shutil.copyfile(card_ov, out_dir / 'v3_card_overlay.png')
+    angles = proj.capture_multi_angles(ov_cid)
+    print(f'[V3 Auto] Pure={card_pure.name} Overlay={card_ov.name} Angles={len(angles)}', flush=True)
+    if body_photo and height_cm is not None:
+        unified_card, bp = proj.merge_body(ov_cid, body_photo, float(height_cm), side_photo=side_body, abmx=True)
+        shutil.copyfile(unified_card, out_dir / 'v3_full_body_card.png')
+        print(f'[V3 Auto + BodyLab] Unified={unified_card.name} Folder={bp.folder}', flush=True)
+    return proj, out_dir
+
+
 def main():
-    ap = argparse.ArgumentParser(description='HS2 FaceLab v2 全流程自动生成与对比验证')
+    ap = argparse.ArgumentParser(description='HS2 FaceLab v3 / v2 全流程自动生成与对比验证')
     ap.add_argument('--photo', default=str(WORK / 'user_target.png'))
     ap.add_argument('--template', default=str(WORK / 'head1_base.png'))
     ap.add_argument('--out', default=None)
     ap.add_argument('--no-hair', action='store_true')
     ap.add_argument('--old', default=None)
+    ap.add_argument('--v2', action='store_true', help='使用 V2 旧版流程')
+    ap.add_argument('--body-photo', default=None, help='可选全身身材照路径（触发 BodyLab 统一合并导出）')
+    ap.add_argument('--side-body', default=None, help='可选侧面身材照路径')
+    ap.add_argument('--height', type=float, default=None, help='目标身高厘米（搭配 --body-photo 使用）')
+    ap.add_argument('--unlock-bones', action='store_true', help='允许 V3 眼神阶段微调眼睑骨骼')
     args = ap.parse_args()
-    run_pipeline(args.photo, args.template, args.out, match_hair=not args.no_hair, old_render_path=args.old)
+    if args.v2:
+        run_pipeline(args.photo, args.template, args.out, match_hair=not args.no_hair, old_render_path=args.old)
+    else:
+        run_v3_pipeline(
+            args.photo, args.template, args.out,
+            body_photo=args.body_photo, height_cm=args.height,
+            side_body=args.side_body, freeze_bones=not args.unlock_bones,
+        )
 
 
 if __name__ == '__main__':

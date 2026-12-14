@@ -1,0 +1,522 @@
+"""V3 Project Orchestration: Stage Checkpoints, Specialized Stages, Rollback, Multi-Angle & BodyLab Merger."""
+import json
+import shutil
+import time
+import uuid
+from pathlib import Path
+import numpy as np
+from PIL import Image
+from tools.client import WORK, request
+from . import maker, appearance, face_v2, face_overlay, eye_studio, hair_head, brow_studio, v3_scoring, regions
+from .vision import image, analyze
+
+HAIR_DB_PATH = Path(__file__).resolve().parents[1] / 'models' / 'hair_db.json'
+ANGLES = [('0° 正脸', 0.0, 0.0), ('+25° 右侧', 25.0, 0.0), ('-25° 左侧', -25.0, 0.0), ('+58° 大侧', 58.0, -3.0)]
+
+
+def default_v3_state():
+    return dict(
+        version=3,
+        toggles=dict(bones_locked=True, eyes=True, hair=True, brows=True, overlay=True),
+        weights=dict(skin=0.58, eye=0.80, lip=0.62, shadow_lift=0.64),
+        checkpoints=[],
+        user_picks=[],
+        angles={},
+    )
+
+
+def load_v3_state(folder):
+    p = Path(folder) / 'v3_state.json'
+    if not p.exists():
+        st = default_v3_state()
+        save_v3_state(folder, st)
+        return st
+    st = json.loads(p.read_text(encoding='utf8'))
+    d = default_v3_state()
+    for k, v in d.items():
+        if k not in st:
+            st[k] = v
+    return st
+
+
+def save_v3_state(folder, state):
+    p = Path(folder) / 'v3_state.json'
+    tmp = p.with_suffix('.tmp')
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf8')
+    tmp.replace(p)
+
+
+def record_checkpoint(proj, stage, cid, round_idx, meta=None):
+    st = load_v3_state(proj.folder)
+    cps = [c for c in st['checkpoints'] if c.get('stage') != stage]
+    cps.append(dict(stage=stage, cid=cid, round_idx=int(round_idx), ts=round(time.time(), 1), meta=meta or {}))
+    st['checkpoints'] = cps
+    save_v3_state(proj.folder, st)
+    return st
+
+
+def rollback_stage(proj, stage_name=None):
+    st = load_v3_state(proj.folder)
+    cps = st.get('checkpoints', [])
+    if not cps:
+        if proj.data['cursor'] > 0:
+            proj.back()
+        return None
+    if stage_name is None:
+        # Roll back to the stage immediately before the latest checkpoint
+        idx = max(0, len(cps) - 2)
+    else:
+        matches = [k for k, c in enumerate(cps) if c.get('stage') == stage_name]
+        if not matches:
+            return None
+        idx = matches[-1]
+    target = cps[idx]
+    st['checkpoints'] = cps[:idx + 1]
+    save_v3_state(proj.folder, st)
+    r_idx = max(0, min(len(proj.data['rounds']) - 1, int(target['round_idx'])))
+    proj.data['cursor'] = r_idx
+    if target.get('cid') and target['cid'] in proj.current['ids']:
+        proj.current['selected'] = [target['cid']]
+    proj.save()
+    return target
+
+
+def _active_seed(proj):
+    """Return active candidate (x, z, ab30, ap, eye_u, brow_u, hs, ov, parent_id) or initialize bone+appear."""
+    if not proj.current:
+        proj.advance(explore=False, locks=(), abmx=False)
+        if proj.data.get('head_id') in (1, 2):
+            proj.advance_deep_refine()
+    r = proj.current
+    cid = (r['selected'][0] if r.get('selected') else r.get('best')) or r['ids'][0]
+    src = proj.item(cid)
+    x = np.array(src['values'], dtype=np.float32)
+    z = np.array(src.get('extras', np.zeros(11, np.float32)), dtype=np.float32)
+    ab30 = {k: np.array(v, dtype=np.float32) for k, v in src['abmx30'].items()} if src.get('abmx30') else {}
+    ap = dict(src.get('appear') or {})
+    eye_u = (proj.folder / src['eye_under']['file']) if src.get('eye_under') else None
+    brow_u = (proj.folder / src['brow_under']['file']) if src.get('brow_under') else None
+    hs = list(src.get('headscale') or [1.0, 1.0, 1.0])
+    ov = src.get('overlay')
+    return cid, x, z, ab30, ap, eye_u, brow_u, hs, ov
+
+
+def _copy_asset(src_path, folder, prefix):
+    if src_path is None:
+        return None
+    src_path = Path(src_path)
+    if not src_path.exists():
+        return None
+    name = f'{prefix}_{uuid.uuid4().hex[:12]}.png'
+    dst = Path(folder) / name
+    shutil.copyfile(src_path, dst)
+    from .project import digest
+    return dict(file=name, hash=digest(dst))
+
+
+def _ensure_abmx_init(ab30):
+    if ab30:
+        return ab30
+    return face_v2.read_face_abmx()
+
+
+def _sync_appear_session(proj, cid, x, z, ab30, ap, eye_u=None, brow_u=None, hs=None, ov=None):
+    request('faceoverlay', 'clearall')
+    request('headscale', 'reset')
+    if ap:
+        ap_eff = dict(ap)
+        ap_eff['eyebrowLayout'] = [float(v) for v in z[:4]]
+        ap_eff['eyebrowTilt'] = float(z[4])
+        appearance.set_appear(ap_eff)
+        time.sleep(0.50)
+    else:
+        maker.extras(z)
+    if ab30:
+        face_v2.apply_face_abmx(ab30)
+    if hs and hs != [1.0, 1.0, 1.0]:
+        request('headscale', f'{hs[0]:.4f},{hs[1]:.4f},{hs[2]:.4f}')
+    if eye_u:
+        face_overlay.set_overlay(Path(eye_u), mode='eyeunder')
+    if brow_u:
+        face_overlay.set_overlay(Path(brow_u), mode='eyebrow')
+    if ov:
+        face_overlay.set_overlay(proj.folder / ov['file'], mode=ov['mode'])
+
+
+def _append_round(proj, parent, ids, seed, focus_name, t0, peak):
+    prev = proj.current
+    first = prev['first'] if prev and prev['depth'] > 1 else parent
+    proj.data['rounds'].append(dict(
+        ids=ids,
+        selected=[ids[0]],
+        best=ids[0],
+        first=first,
+        previous=proj.data['cursor'],
+        depth=(prev['depth'] + 1) if prev else 1,
+        seed=seed,
+        locks=list(regions.GROUPS),
+        abmx=False,
+        focus=focus_name,
+        seconds=round(time.monotonic() - t0, 2),
+        peakMiB=max(peak or [0]),
+        explore=False,
+    ))
+    proj.data['cursor'] = len(proj.data['rounds']) - 1
+    proj.save()
+
+
+def run_eyes_stage(proj, freeze_bones=True):
+    from .project import digest, memory, uid
+    t0 = time.monotonic()
+    parent, x, z, ab30, ap, _, brow_u, hs, ov = _active_seed(proj)
+    target_rgb = image(proj.folder / 'target.png')
+    stage_dir = proj.folder / 'v3_eyes_tmp'
+    stage_dir.mkdir(exist_ok=True)
+    seed = uuid.uuid4().int >> 96
+    s0_vec = np.array(proj.data.get('s0_init', x.tolist()), dtype=np.float32)
+
+    with maker.session(proj.iris_template(proj.iris(parent))):
+        ab_use = _ensure_abmx_init(ab30)
+        ap_use = ap if ap else appearance.read_appear()
+        _sync_appear_session(proj, parent, x, z, ab_use, ap_use, eye_u=None, brow_u=brow_u, hs=hs, ov=None)
+        proj.report('V3 眼神专调 · 正在匹配虹膜质感与视线')
+        best_s, best_ab, best_ap, eye_u_p, _, info = eye_studio.optimize_eyes_live(
+            target_rgb,
+            x,
+            ab_use,
+            ap_use,
+            s0_vec,
+            lambda tag, s, delay: maker.render(f'v3p_e_{uid()}', s, delay),
+            face_v2.apply_face_abmx,
+            stage_dir,
+            eval_hair_ap=ap_use,
+            freeze_bones=freeze_bones,
+        )
+        grid = json.loads((stage_dir / 'eye_grid' / 'grid.json').read_text(encoding='utf8'))
+        ids, peak = [], []
+        u_cache = {}
+        hair_keys = {'hairBackId', 'hairFrontId', 'hairSideId', 'hairColor', 'hairSmoothness', 'hairMetallic', 'hairSpecular',
+                     'hairFrontPos', 'hairFrontRot', 'hairSidePos', 'hairSideRot'}
+        hair_part = {hk: ap_use[hk] for hk in hair_keys if hk in ap_use}
+        for k, ent in enumerate(grid[:9]):
+            proj.check()
+            ap_item = {**ent['ap'], **hair_part}
+            u_str = ent.get('u_png')
+            if u_str and u_str not in u_cache:
+                u_cache[u_str] = _copy_asset(u_str, proj.folder, 'eye_u')
+            eu_rec = u_cache.get(u_str)
+            cid = proj.capture(
+                np.array(ent['sliders'], dtype=np.float32),
+                [parent],
+                seed,
+                '眼神首选' if k == 0 else ent['tag'][:12],
+                z,
+                abmx30=best_ab,
+                appear=ap_item,
+                overlay=ov,
+                eye_under=eu_rec,
+                brow_under=_copy_asset(brow_u, proj.folder, 'brow_u') if brow_u else None,
+                headscale=hs,
+            )
+            ids.append(cid)
+            peak.append(memory() or 0)
+        request('faceoverlay', 'clearall')
+        request('headscale', 'reset')
+
+    _append_round(proj, parent, ids, seed, '眼神专调', t0, peak)
+    record_checkpoint(proj, 'eyes', ids[0], proj.data['cursor'], meta={'changes': info.get('changes', [])})
+    return ids[0], info
+
+
+def run_hair_stage(proj):
+    from .project import memory, uid
+    if not HAIR_DB_PATH.exists():
+        raise FileNotFoundError(f'请先构建本地发型库: {HAIR_DB_PATH}')
+    t0 = time.monotonic()
+    parent, x, z, ab30, ap, eye_u, brow_u, _, ov = _active_seed(proj)
+    target_rgb = image(proj.folder / 'target.png')
+    stage_dir = proj.folder / 'v3_hair_tmp'
+    stage_dir.mkdir(exist_ok=True)
+    seed = uuid.uuid4().int >> 96
+
+    with maker.session(proj.iris_template(proj.iris(parent))):
+        ab_use = _ensure_abmx_init(ab30)
+        ap_use = ap if ap else appearance.read_appear()
+        _sync_appear_session(proj, parent, x, z, ab_use, ap_use, eye_u=eye_u, brow_u=brow_u, hs=[1.0, 1.0, 1.0], ov=ov)
+        proj.report('V3 发型头型 · 正在检索本机发型库与头包脸比例')
+        best_s, best_ab, best_ap, best_hs, info = hair_head.optimize_head_hair_live(
+            target_rgb,
+            x,
+            ab_use,
+            ap_use,
+            eye_u,
+            HAIR_DB_PATH,
+            lambda tag, s, delay: maker.render(f'v3p_h_{uid()}', s, delay),
+            face_v2.apply_face_abmx,
+            request,
+            stage_dir,
+        )
+        grid = json.loads((stage_dir / 'hair_grid' / 'grid.json').read_text(encoding='utf8'))
+        ids, peak = [], []
+        eu_rec = _copy_asset(eye_u, proj.folder, 'eye_u') if eye_u else None
+        bu_rec = _copy_asset(brow_u, proj.folder, 'brow_u') if brow_u else None
+        # Ensure index 0 uses best hair + refined headscale/framing!
+        cands = [dict(tag='头型发型首选', ap=best_ap, hs=best_hs)]
+        for ent in grid:
+            if len(cands) >= 9:
+                break
+            if (ent['hairBackId'], ent['hairFrontId'], ent['hairSideId']) == (best_ap['hairBackId'], best_ap['hairFrontId'], best_ap['hairSideId']) and len(cands) == 1:
+                continue
+            cands.append(dict(tag=f"B{ent['hairBackId']} F{ent['hairFrontId']} S{ent['hairSideId']}", ap=ent['ap'], hs=ent.get('headscale', best_hs)))
+
+        for k, ent in enumerate(cands[:9]):
+            proj.check()
+            cid = proj.capture(
+                best_s,
+                [parent],
+                seed,
+                ent['tag'][:14],
+                z,
+                abmx30=best_ab,
+                appear=ent['ap'],
+                overlay=ov,
+                eye_under=eu_rec,
+                brow_under=bu_rec,
+                headscale=ent['hs'],
+            )
+            ids.append(cid)
+            peak.append(memory() or 0)
+        request('faceoverlay', 'clearall')
+        request('headscale', 'reset')
+
+    _append_round(proj, parent, ids, seed, '头型与发型', t0, peak)
+    record_checkpoint(proj, 'hair', ids[0], proj.data['cursor'], meta={'headscale': best_hs, 'changes': info.get('changes', [])})
+    return ids[0], info
+
+
+def run_brows_stage(proj):
+    from .project import memory, uid
+    t0 = time.monotonic()
+    parent, x, z, ab30, ap, eye_u, _, hs, ov = _active_seed(proj)
+    target_rgb = image(proj.folder / 'target.png')
+    stage_dir = proj.folder / 'v3_brow_tmp'
+    stage_dir.mkdir(exist_ok=True)
+    seed = uuid.uuid4().int >> 96
+
+    with maker.session(proj.iris_template(proj.iris(parent))):
+        ab_use = _ensure_abmx_init(ab30)
+        ap_use = ap if ap else appearance.read_appear()
+        _sync_appear_session(proj, parent, x, z, ab_use, dict(ap_use, hairFrontId=0, hairSideId=0), eye_u=eye_u, brow_u=None, hs=hs, ov=ov)
+        proj.report('V3 眉毛专调 · 正在解耦眉形并优选写实眉型')
+        best_ap_open, best_z, best_brow_p, info = brow_studio.optimize_eyebrows_live(
+            target_rgb, dict(ap_use, hairFrontId=0, hairSideId=0), z, ab_use, x,
+            lambda tag, s, delay: maker.render(f'v3p_b_{uid()}', s, delay),
+            face_v2.apply_face_abmx, stage_dir,
+        )
+        hair_keys = {'hairBackId', 'hairFrontId', 'hairSideId', 'hairColor', 'hairSmoothness', 'hairMetallic', 'hairSpecular',
+                     'hairFrontPos', 'hairFrontRot', 'hairSidePos', 'hairSideRot'}
+        hair_part = {hk: ap_use[hk] for hk in hair_keys if hk in ap_use}
+        ap_win = {**best_ap_open, **hair_part}
+        eu_rec = _copy_asset(eye_u, proj.folder, 'eye_u') if eye_u else None
+        bu_synth = _copy_asset(stage_dir / 'v3_eyebrow_under.png', proj.folder, 'brow_u')
+        bu_win = bu_synth if best_brow_p is not None else None
+
+        bcol = np.array(ap_win.get('eyebrowColor', [0.35, 0.28, 0.24, 1.0])[:3], np.float32)
+        variants = [
+            ('最佳眉形', ap_win, best_z, bu_win),
+            ('原生柔和眉', dict(ap_use, eyebrowId=ap_use.get('eyebrowId', 2)), z, None),
+            ('独立描眉 · 浅灰棕', dict(ap_win, eyebrowId=0, eyebrowColor=[round(float(np.clip(c * 1.45, 0.08, 0.72)), 3) for c in bcol] + [1.0]), best_z, bu_synth),
+            ('独立描眉 · 自然深棕', dict(ap_win, eyebrowId=0, eyebrowColor=[round(float(np.clip(c * 1.15, 0.06, 0.70)), 3) for c in bcol] + [1.0]), best_z, bu_synth),
+            ('原生眉上移', dict(ap_use), np.clip(best_z + np.array([0, 0.06, 0, 0, 0, 0, 0, 0, 0, 0, 0], np.float32), 0, 1.15), None),
+            ('原生眉下移', dict(ap_use), np.clip(best_z + np.array([0, -0.06, 0, 0, 0, 0, 0, 0, 0, 0, 0], np.float32), 0, 1.15), None),
+            ('原生眉细长', dict(ap_use), np.clip(best_z + np.array([0, 0, 0.06, -0.06, 0, 0, 0, 0, 0, 0, 0], np.float32), 0, 1.15), None),
+            ('原生眉减浓', dict(ap_use, eyebrowColor=[round(float(np.clip(c * 1.18, 0.08, 0.75)), 3) for c in bcol] + [1.0]), best_z, None),
+            ('原生眉加深', dict(ap_use, eyebrowColor=[round(float(np.clip(c * 0.78, 0.04, 0.65)), 3) for c in bcol] + [1.0]), best_z, None),
+        ]
+        ids, peak = [], []
+        for lbl, ap_v, z_v, bu_v in variants:
+            proj.check()
+            cid = proj.capture(x, [parent], seed, lbl, z_v, abmx30=ab_use, appear=ap_v, overlay=ov, eye_under=eu_rec, brow_under=bu_v, headscale=hs)
+            ids.append(cid)
+            peak.append(memory() or 0)
+        request('faceoverlay', 'clearall')
+        request('headscale', 'reset')
+
+    _append_round(proj, parent, ids, seed, '眉毛专调', t0, peak)
+    record_checkpoint(proj, 'brows', ids[0], proj.data['cursor'], meta={'changes': info.get('changes', [])})
+    return ids[0], info
+
+
+def run_overlay_stage(proj, weights=None):
+    from .project import digest, memory, uid
+    t0 = time.monotonic()
+    st = load_v3_state(proj.folder)
+    w = dict(st['weights'])
+    if weights:
+        w.update(weights)
+    st['weights'] = w
+    save_v3_state(proj.folder, st)
+
+    parent, x, z, ab30, ap, eye_u, brow_u, hs, _ = _active_seed(proj)
+    target_rgb = image(proj.folder / 'target.png')
+    hair_prof = hair_head.extract_head_hair_profile(target_rgb)
+    seed = uuid.uuid4().int >> 96
+
+    sk, ey, lp, sh = float(w['skin']), float(w['eye']), float(w['lip']), float(w['shadow_lift'])
+    presets = [
+        ('当前配置', sk, ey, lp, sh),
+        ('轻透自然', max(0.35, sk - 0.14), max(0.55, ey - 0.10), max(0.42, lp - 0.10), min(0.85, sh + 0.08)),
+        ('高保真平衡', min(0.74, sk + 0.06), min(0.86, ey + 0.06), min(0.72, lp + 0.06), sh),
+        ('眼唇强化', max(0.42, sk - 0.06), min(0.88, ey + 0.10), min(0.75, lp + 0.10), sh),
+        ('浅阴影减龄', sk, ey, lp, min(0.90, sh + 0.18)),
+        ('低肤色融合', max(0.32, sk - 0.20), ey, lp, sh),
+        ('全脸高融合', min(0.76, sk + 0.10), min(0.88, ey + 0.08), min(0.74, lp + 0.08), max(0.40, sh - 0.08)),
+        ('柔和雾面唇', sk, ey, max(0.35, lp - 0.18), sh),
+    ]
+
+    with maker.session(proj.iris_template(proj.iris(parent))):
+        ab_use = _ensure_abmx_init(ab30)
+        ap_use = ap if ap else appearance.read_appear()
+        hair_keys = {'hairBackId', 'hairFrontId', 'hairSideId', 'hairColor', 'hairSmoothness', 'hairMetallic', 'hairSpecular',
+                     'hairFrontPos', 'hairFrontRot', 'hairSidePos', 'hairSideRot'}
+        ap_open = {**ap_use, 'hairFrontId': 0, 'hairSideId': 0}
+        _sync_appear_session(proj, parent, x, z, ab_use, ap_open, eye_u=eye_u, brow_u=brow_u, hs=hs, ov=None)
+        open_shot = maker.render('v3p_ov_base_' + uid(), x, 0.25)
+        open_rgb = image(open_shot)
+        request('faceuv', open_shot.stem, 0, 0.5, 0, 19, 9)
+        fuv_path = WORK / (open_shot.stem + '.fuv')
+        lut = face_overlay.build_uv_remap(fuv_path, h=512, w=512, tex_size=1024)
+
+        def _render_uv(ov_p, mode):
+            face_overlay.set_overlay(ov_p, mode=mode)
+            return maker.render('v3p_uv_' + uid(), x, 0.16)
+
+        ov_recs = []
+        for idx_p, (lbl, s_o, e_o, l_o, sh_l) in enumerate(presets):
+            proj.check()
+            proj.report(f'V3 分区贴图 · 正在烘培 {idx_p + 1} / {len(presets)} ({lbl})')
+            face_overlay.set_overlay(None, mode='over')
+            ov_name = f'uv3_{uid()}.png'
+            ov_path = proj.folder / ov_name
+            face_overlay.build_regional_face_overlay(
+                target_rgb, open_rgb, fuv_path, ov_path, _render_uv,
+                skin_opacity=s_o, eye_opacity=e_o, lip_opacity=l_o, shadow_lift=sh_l,
+                exclude_brows=True, de_bang=True, iters=3, lut=lut,
+            )
+            ov_recs.append((lbl, dict(mode='over', file=ov_name, hash=digest(ov_path), skin=s_o, eye=e_o, lip=l_o, shadow_lift=sh_l)))
+
+        # Render all 9 candidates cleanly with full hair & natural lipGloss
+        eu_rec = _copy_asset(eye_u, proj.folder, 'eye_u') if eye_u else None
+        bu_rec = _copy_asset(brow_u, proj.folder, 'brow_u') if brow_u else None
+        ap_lip = dict(ap_use, lipGloss=0.30)
+        ids, peak = [], []
+        c0 = proj.capture(x, [parent], seed, '0% 无贴图', z, abmx30=ab_use, appear=ap_use, overlay=None, eye_under=eu_rec, brow_under=bu_rec, headscale=hs)
+        sc0 = v3_scoring.decomposed_scores(target_rgb, image(proj.folder / f'{c0}.png'), hair_prof)
+        proj.item(c0)['v3Scores'] = sc0
+        ids.append(c0)
+        peak.append(memory() or 0)
+
+        best_ov_cid = c0
+        best_overall = -1.0
+        for idx_p, (lbl, ov_rec) in enumerate(ov_recs):
+            proj.check()
+            proj.report(f'V3 分区贴图 · 正在带发实拍 {idx_p + 1} / {len(ov_recs)}')
+            cid = proj.capture(x, [parent], seed, lbl, z, abmx30=ab_use, appear=ap_lip, overlay=ov_rec, eye_under=eu_rec, brow_under=bu_rec, headscale=hs)
+            sc = v3_scoring.decomposed_scores(target_rgb, image(proj.folder / f'{cid}.png'), hair_prof)
+            ok, why = v3_scoring.guardrail_accept(sc0, sc, freeze_bones=True)
+            proj.item(cid)['v3Scores'] = sc
+            proj.item(cid)['guardrail'] = why
+            if ok and sc['overall'] > best_overall:
+                best_overall = sc['overall']
+                best_ov_cid = cid
+            ids.append(cid)
+            peak.append(memory() or 0)
+        request('faceoverlay', 'clearall')
+        request('headscale', 'reset')
+
+    _append_round(proj, parent, ids, seed, '分区贴图', t0, peak)
+    proj.current['selected'] = [best_ov_cid if best_overall > 0 else ids[1]]
+    proj.current['best'] = proj.current['selected'][0]
+    proj.save()
+    record_checkpoint(proj, 'overlay', proj.current['best'], proj.data['cursor'], meta={'weights': w})
+    return proj.current['best'], ids[0]
+
+
+def run_auto_pipeline(proj, toggles=None, weights=None):
+    st = load_v3_state(proj.folder)
+    tg = dict(st['toggles'])
+    if toggles:
+        tg.update(toggles)
+    st['toggles'] = tg
+    if weights:
+        st['weights'].update(weights)
+    save_v3_state(proj.folder, st)
+
+    done_stages = {c['stage'] for c in st.get('checkpoints', [])}
+    if not proj.current:
+        proj.report('V3 自动流程 · 第 1 步 骨相与基础妆容')
+        proj.advance(explore=False, locks=(), abmx=False)
+        if proj.data.get('head_id') in (1, 2):
+            proj.advance_deep_refine()
+        record_checkpoint(proj, 'bones', proj.current['selected'][0], proj.data['cursor'])
+
+    if tg.get('eyes', True) and 'eyes' not in done_stages:
+        run_eyes_stage(proj, freeze_bones=bool(tg.get('bones_locked', True)))
+    if tg.get('hair', True) and 'hair' not in done_stages:
+        run_hair_stage(proj)
+    if tg.get('brows', True) and 'brows' not in done_stages:
+        run_brows_stage(proj)
+    pure_cid = proj.current['selected'][0]
+    ov_cid = pure_cid
+    if tg.get('overlay', True) and 'overlay' not in done_stages:
+        ov_cid, pure_cid = run_overlay_stage(proj, weights=st['weights'])
+    return pure_cid, ov_cid
+
+
+def capture_angles(proj, cid):
+    src = proj.item(cid)
+    x = np.array(src['values'], dtype=np.float32)
+    z = np.array(src.get('extras', np.zeros(11, np.float32)), dtype=np.float32)
+    ab30 = {k: np.array(v, dtype=np.float32) for k, v in src['abmx30'].items()} if src.get('abmx30') else None
+    ap = src.get('appear')
+    eye_u = (proj.folder / src['eye_under']['file']) if src.get('eye_under') else None
+    brow_u = (proj.folder / src['brow_under']['file']) if src.get('brow_under') else None
+    hs = src.get('headscale')
+    ov = src.get('overlay')
+
+    ang_dir = proj.folder / f'angles_{cid}'
+    ang_dir.mkdir(exist_ok=True)
+    res = {}
+    with maker.session(proj.iris_template(proj.iris(cid))):
+        _sync_appear_session(proj, cid, x, z, ab30, ap, eye_u=eye_u, brow_u=brow_u, hs=hs, ov=ov)
+        maker.apply(x)
+        time.sleep(0.35)
+        for idx, (lbl, yaw, pitch) in enumerate(ANGLES):
+            p = maker.capture_angle(f'v3ang_{cid}_{idx}', yaw=yaw, pitch=pitch)
+            dst = ang_dir / f'{idx}.png'
+            shutil.copyfile(p, dst)
+            res[lbl] = str(dst.relative_to(proj.folder))
+        request('faceoverlay', 'clearall')
+        request('headscale', 'reset')
+
+    st = load_v3_state(proj.folder)
+    st['angles'][cid] = res
+    save_v3_state(proj.folder, st)
+    return res
+
+
+def merge_body(proj, cid, body_photo, height_cm, side_photo=None, abmx=False):
+    from .body_project import BodyProject
+    proj.report('身材融合 · 正在导出当前 V3 脸部人物卡')
+    face_card = proj.export(cid)
+    proj.report('身材融合 · 正在创建身材拟合项目')
+    bp = BodyProject.create(face_card, body_photo, height_cm, side_photo=side_photo, manual=False)
+    bp.report = proj.report
+    bp.cancel = proj.cancel
+    bp.advance(locks=('头身比',), abmx=abmx)
+    best_b = bp.current['ids'][0]
+    unified_card = bp.export(best_b)
+    dst = proj.folder / 'exports' / f'unified_{unified_card.name}'
+    dst.parent.mkdir(exist_ok=True)
+    shutil.copyfile(unified_card, dst)
+    return dst, bp

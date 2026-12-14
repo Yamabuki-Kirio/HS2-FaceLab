@@ -37,7 +37,7 @@ public sealed partial class FaceLab {
             Quaternion orbit=Quaternion.Euler(pitch,yaw,0f);
             go.transform.position=point+head.rotation*(orbit*new Vector3(0,0,dist));
             go.transform.LookAt(point,head.up);
-            if(restore!=null)ForceEyesOpen(c);
+            if(restore!=null && !customEyesState)ForceEyesOpen(c);
             cam.Render();
             RenderTexture.active=rt;
             tex=new Texture2D(512,512,TextureFormat.RGB24,false);
@@ -55,6 +55,7 @@ public sealed partial class FaceLab {
     string Card(ChaControl c,string[] a){
         string file=Output(a[1]);
         if(a[0]=="load"){
+            customEyesState=false;
             var check=new ChaFileControl();
             if(!check.LoadCharaFile(file,1)||check.parameter.sex!=1)throw new Exception("invalid female card");
             c.chaFile.LoadFileLimited(file,1,true,true,true,true,true); // returns false even after success

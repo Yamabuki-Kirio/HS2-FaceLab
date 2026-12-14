@@ -1,0 +1,176 @@
+"""V3 Stage D: Decomposed Multi-Stage Scoring & Visual Anti-Artifact Guardrails."""
+import cv2
+import numpy as np
+from . import identity, eye_studio, hair_head
+from .vision import detectors
+
+
+def neck_jaw_delta_e(rgb):
+    """Measure CIE LAB Delta-E between lower cheek/jaw edge and upper neck skin."""
+    res = detectors()[1].process(rgb).multi_face_landmarks or []
+    if not res:
+        return 0.0
+    h, w = rgb.shape[:2]
+    pts = np.array([(lm.x * w, lm.y * h) for lm in res[0].landmark], dtype=np.float32)
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+
+    jaw_px = []
+    for idx in (148, 176, 149, 377, 400, 378):
+        x, y = int(round(pts[idx, 0])), int(round(pts[idx, 1] - 10))
+        if 4 <= x < w - 4 and 4 <= y < h - 4:
+            jaw_px.append(lab[y - 3:y + 4, x - 3:x + 4].reshape(-1, 3))
+
+    chin_x, chin_y = int(round(pts[152, 0])), int(round(pts[152, 1]))
+    ny0, ny1 = min(h - 4, chin_y + 22), min(h, chin_y + 44)
+    nx0, nx1 = max(0, chin_x - 24), min(w, chin_x + 25)
+    if not jaw_px or ny1 <= ny0 or nx1 <= nx0:
+        return 0.0
+    jaw_med = np.median(np.vstack(jaw_px), axis=0)
+    neck_med = np.median(lab[ny0:ny1, nx0:nx1].reshape(-1, 3), axis=0)
+    # OpenCV 8-bit LAB scales L* by 2.55, a*/b* centered at 128 -> approximate CIE76 Delta-E
+    dl = (jaw_med[0] - neck_med[0]) / 2.55
+    da = jaw_med[1] - neck_med[1]
+    db = jaw_med[2] - neck_med[2]
+    return float(np.sqrt(dl * dl + da * da + db * db))
+
+
+def undereye_luma_gap(rgb):
+    """Measure under-eye tear-trough darkening vs mid-cheek skin (CIE L* deficit)."""
+    res = detectors()[1].process(rgb).multi_face_landmarks or []
+    if not res:
+        return 0.0
+    h, w = rgb.shape[:2]
+    pts = np.array([(lm.x * w, lm.y * h) for lm in res[0].landmark], dtype=np.float32)
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+
+    ue_idx = (111, 117, 118, 340, 346, 347)
+    ck_idx = (205, 50, 425, 280)
+    ue_vals, ck_vals = [], []
+    for idx in ue_idx:
+        x, y = int(round(pts[idx, 0])), int(round(pts[idx, 1]))
+        if 3 <= x < w - 3 and 3 <= y < h - 3:
+            ue_vals.append(lab[y - 2:y + 3, x - 2:x + 3, 0].reshape(-1))
+    for idx in ck_idx:
+        x, y = int(round(pts[idx, 0])), int(round(pts[idx, 1]))
+        if 4 <= x < w - 4 and 4 <= y < h - 4:
+            ck_vals.append(lab[y - 3:y + 4, x - 3:x + 4, 0].reshape(-1))
+    if not ue_vals or not ck_vals:
+        return 0.0
+    return max(0.0, float(np.median(np.concatenate(ck_vals)) - np.median(np.concatenate(ue_vals))) / 2.55)
+
+
+def hue_drift(target_rgb, cand_rgb):
+    """Measure facial cheek hue/chroma drift (a*, b* Delta-E) against target portrait."""
+    res_t = detectors()[1].process(target_rgb).multi_face_landmarks or []
+    res_c = detectors()[1].process(cand_rgb).multi_face_landmarks or []
+    if not res_t or not res_c:
+        return 0.0
+    def _ab(rgb, res):
+        h, w = rgb.shape[:2]
+        pts = np.array([(lm.x * w, lm.y * h) for lm in res[0].landmark], dtype=np.float32)
+        lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        s = []
+        for idx in (205, 50, 425, 280):
+            x, y = int(round(pts[idx, 0])), int(round(pts[idx, 1]))
+            if 4 <= x < w - 4 and 4 <= y < h - 4:
+                s.append(lab[y - 3:y + 4, x - 3:x + 4, 1:3].reshape(-1, 2))
+        return np.median(np.vstack(s), axis=0) if s else np.array([128.0, 128.0], np.float32)
+    ab_t, ab_c = _ab(target_rgb, res_t), _ab(cand_rgb, res_c)
+    return float(np.linalg.norm(ab_t - ab_c))
+
+
+def _brow_patch_corr(target_rgb, cand_rgb):
+    at = identity._align_512(target_rgb)
+    ac = identity._align_512(cand_rgb)
+    if at is None or ac is None:
+        return 0.0
+    gt = cv2.cvtColor(at[168:214, 144:368], cv2.COLOR_RGB2GRAY).astype(np.float32)
+    gc = cv2.cvtColor(ac[168:214, 144:368], cv2.COLOR_RGB2GRAY).astype(np.float32)
+    gt = (gt - gt.mean()) / max(float(gt.std()), 1.0)
+    gc = (gc - gc.mean()) / max(float(gc.std()), 1.0)
+    return float(np.clip(np.mean(gt * gc), 0.0, 1.0))
+
+
+def decomposed_scores(target_rgb, cand_rgb, target_hair_prof=None, multi_angle_rgbs=None):
+    """Compute decomposed Stage A/B/C/D identity & visual quality scores + guardrail verdict."""
+    ds = identity.detailed_similarity(target_rgb, cand_rgb) or dict(sface=0.0, arcface=0.0, ensemble=0.0)
+    reg = identity.regional_scores(target_rgb, cand_rgb) or dict(eyes=0.0, nose=0.0, mouth=0.0)
+
+    # Hair contour IoU if target hair profile provided
+    hair_iou = 0.0
+    if target_hair_prof is not None:
+        try:
+            cp = hair_head.extract_head_hair_profile(cand_rgb)
+            ts = target_hair_prof['silhouette_32'].astype(bool)
+            cs = cp['silhouette_32'].astype(bool)
+            hair_iou = float(np.logical_and(ts, cs).sum() / max(np.logical_or(ts, cs).sum(), 1))
+        except ValueError:
+            hair_iou = 0.0
+
+    neck_de = neck_jaw_delta_e(cand_rgb)
+    h_drift = hue_drift(target_rgb, cand_rgb)
+    ue_gap = undereye_luma_gap(cand_rgb)
+
+    # Skin naturalness penalty
+    skin_score = float(np.clip(1.0 - max(0.0, neck_de - 2.5) / 14.0 - max(0.0, h_drift - 4.0) / 16.0 - max(0.0, ue_gap - 5.5) / 15.0, 0.0, 1.0))
+
+    # Multi-angle consistency & silhouette naturalness
+    ang_scores = []
+    if multi_angle_rgbs:
+        emb_t = identity.dual_embedding(target_rgb)
+        for im in multi_angle_rgbs:
+            s_a = identity.dual_similarity(identity.dual_embedding(im), emb_t)
+            if s_a is not None:
+                ang_scores.append(float(s_a['ensemble']))
+    multi_angle = float(np.mean(ang_scores)) if ang_scores else float(ds['ensemble'])
+
+    bone_score = float(0.40 * ds['ensemble'] + 0.34 * reg.get('nose', 0.0) + 0.26 * reg.get('mouth', 0.0))
+    eye_score = float(reg.get('eyes', 0.0))
+    brow_score = _brow_patch_corr(target_rgb, cand_rgb)
+    overall = float(
+        0.54 * ds['ensemble']
+        + 0.14 * eye_score
+        + 0.10 * brow_score
+        + 0.10 * bone_score
+        + 0.07 * hair_iou
+        + 0.05 * skin_score
+    )
+
+    warnings = []
+    if neck_de > 6.5:
+        warnings.append(f'neck_deltaE={neck_de:.2f}>6.5')
+    if h_drift > 11.0:
+        warnings.append(f'hue_drift={h_drift:.2f}>11.0')
+    if ue_gap > 11.0:
+        warnings.append(f'undereye_shadow={ue_gap:.2f}>11.0')
+
+    return dict(
+        ensemble=round(float(ds['ensemble']), 4),
+        arcface=round(float(ds['arcface']), 4),
+        sface=round(float(ds['sface']), 4),
+        bone_score=round(bone_score, 4),
+        eye_score=round(eye_score, 4),
+        brow_score=round(brow_score, 4),
+        hair_contour_score=round(hair_iou, 4),
+        skin_quality_score=round(skin_score, 4),
+        multi_angle_score=round(multi_angle, 4),
+        neck_delta_e=round(neck_de, 2),
+        hue_drift=round(h_drift, 2),
+        undereye_gap=round(ue_gap, 2),
+        overall=round(overall, 4),
+        guardrail_ok=(len(warnings) == 0),
+        warnings=warnings,
+    )
+
+
+def guardrail_accept(prev_scores, cand_scores, freeze_bones=False):
+    """Reject candidates where recognizer score rises via visual degradation or bone drift."""
+    if cand_scores['neck_delta_e'] > max(6.8, prev_scores['neck_delta_e'] + 2.5):
+        return False, 'neck_mismatch'
+    if cand_scores['hue_drift'] > max(12.0, prev_scores['hue_drift'] + 3.0):
+        return False, 'hue_drift'
+    if cand_scores['undereye_gap'] > max(12.0, prev_scores['undereye_gap'] + 3.0):
+        return False, 'undereye_dark'
+    if freeze_bones and cand_scores['bone_score'] < prev_scores['bone_score'] - 0.04:
+        return False, 'bone_drift'
+    return True, 'ok'
