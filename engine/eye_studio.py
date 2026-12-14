@@ -393,6 +393,28 @@ def eye_focus_score(target_rgb, cand_rgb, target_prof, emb_t, include_aegyosal=F
     return obj, ds, eye_reg
 
 
+def _gaze_catchlight_score(target_prof, cand_rgb, ds, eye_reg):
+    """Score post-eyelid vertical gaze & catchlight match without letting full-face drift drop iris position."""
+    try:
+        cp = extract_eye_profile(cand_rgb)
+    except ValueError:
+        return -1.0
+    v_err = abs(float(cp['iris_vert_offset']) - float(target_prof['iris_vert_offset']))
+    t_cl = target_prof.get('catchlight', {})
+    c_cl = cp.get('catchlight', {})
+    t_peak = float(t_cl.get('peak_luma', 0.0))
+    c_peak = float(c_cl.get('peak_luma', 0.0))
+    if t_peak > 130.0:
+        lum_sim = 1.0 - min(1.0, abs(c_peak - t_peak) / 90.0)
+        pos_err = float(np.hypot(float(c_cl.get('x', 0.0)) - float(t_cl.get('x', 0.0)),
+                                 float(c_cl.get('y', 0.0)) - float(t_cl.get('y', 0.0))))
+        pos_sim = 1.0 - min(1.0, pos_err / 0.45)
+        cl_sim = 0.55 * lum_sim + 0.45 * pos_sim
+    else:
+        cl_sim = 0.5
+    return float(0.32 * float(ds['ensemble']) + 0.25 * float(eye_reg) - 1.40 * v_err + 0.14 * cl_sim)
+
+
 def optimize_eyes_live(
     target_rgb,
     init_sliders,
@@ -516,8 +538,6 @@ def optimize_eyes_live(
     ap_sweeps = [
         ('blackW', [(f'{bw:.2f}', dict(blackW=bw, blackH=bw)) for bw in [0.42, 0.48, 0.54]]),
         ('pupilW', [(f'{pw:.2f}', dict(pupilW=pw, pupilH=round(pw * 0.96, 4))) for pw in [0.60, 0.64, 0.68, 0.72]]),
-        ('pupilY', [(f'{py:.2f}', dict(pupilY=py)) for py in [0.50, 0.54, 0.57, 0.60]]),
-        ('hlId', [(str(hid), dict(hlId=hid)) for hid in [6, 13, 20, 44, 7]]),
         ('hlLayout', [('photo', dict(hlLayout=hl_photo)), ('center', dict(hlLayout=[0.5, 0.5, 0.5, 0.5]))]),
         ('whiteShadow', [(f'{ws:.2f}', dict(whiteShadowScale=ws)) for ws in [0.18, 0.22, 0.24, 0.28]]),
         ('eyelashes', [(str(el), dict(eyelashesId=el)) for el in [6, 3, 5, 0]]),
@@ -554,6 +574,27 @@ def optimize_eyes_live(
                     best_obj, best_ds, best_ereg, best_s = o, ds, er, cs
                     changes.append(f's{idx}{"+" if sgn > 0 else "-"}')
                     break
+
+    # 3.5 Post-eyelid vertical gaze & catchlight lock (after eyelid arches settle)
+    o_gb, ds_gb, er_gb = evaluate_state('gaze_base', best_s, best_ab, best_ap, best_u)
+    best_gaze = _gaze_catchlight_score(prof, image(history[-1]['path']), ds_gb, er_gb)
+    for gname, cands in (
+        ('pupilY', [(f'{py:.2f}', dict(pupilY=py)) for py in [0.50, 0.52, 0.54, 0.56, 0.58]]),
+        ('hlId', [(str(hid), dict(hlId=hid)) for hid in [7, 6, 13, 20, 44]]),
+    ):
+        picked = None
+        for tag, upd in cands:
+            cand = dict(best_ap, **upd)
+            if all(cand.get(k) == best_ap.get(k) for k in upd):
+                continue
+            o, ds, er = evaluate_state(f'{gname}_{tag}'.replace('.', ''), best_s, best_ab, cand, best_u)
+            g = _gaze_catchlight_score(prof, image(history[-1]['path']), ds, er)
+            if g > best_gaze + 0.002 and float(ds['ensemble']) >= float(best_ds['ensemble']) - 0.015:
+                best_gaze, best_obj, best_ds, best_ereg = g, o, ds, er
+                best_ap = cand
+                picked = f'{gname}={tag}'
+        if picked:
+            changes.append(picked)
 
     # 4. Gentle 3D lower-lid normal-map sweep isolated to aeg_pen so core eye & iris remain untouched
     aeg_str = float(prof.get('aegyosal', {}).get('strength', 0.0))

@@ -73,3 +73,11 @@ test_locks.py 第 3 轮实测锁定眼睛和眉毛并启用 ABMX。保留首选�
     - 阶段 B（`tools/run_v3_hair.py`）：选出干净披肩碎发 `B=8 F=12 S=2`（`headscale=[1.0, 1.0, 1.0]`, `smooth=0.32, met=0.05`），`Ens=0.3623`，重载 `faceMAE=0.2435`；`hair_audit_sheet.png` 目视确认双眼露神清晰、全视角无穿帮。
     - 阶段 C（`tools/run_v3_skin_brow.py`）：优选 `youthful_soft`，`Card A Ens=0.3645`（`MAE=0.243`），`Card B` 导出 `Ens=0.6488`（`ArcFace=0.6625`, `NeckDE=3.92`, `clip=0.02%`, `guardrail_ok=True`, `MAE=0.001`）；重载 `v3_card_overlay_reload.png` 实测 **`Ens=0.6605`**（超越 `V2_B 0.6535`）、**`ArcFace=0.6724`**、**`SFace=0.6428`**（显著超越 `V2_B 0.6225`），卧蚕 **`fold_depth=24.29 / roll_relief=7.65`**（vs 原照 `26.78 / 4.96`）；经 `diag_aegyosal.png`、`skin_brow_audit_sheet.png` 与 `final_v2_vs_v3.png` 目视复查，神态、眼裂、卧蚕与发廓整体融合自然。
     - 阶段 F & UI 回归：`python -X utf8 tools/verify_v3_final.py` PASSED（`cross_head2_short sr_arc=0.9942`, `cross_head1_bob sr_arc=0.9951`，162.0 cm 融合卡重载实测 `162.00 cm`, `headscale=[1.0, 1.0, 1.0]`）；`python -X utf8 test_v3_ui.py` PASSED（`V3 UI & STATE INTEGRATION TEST PASSED!`）。
+32: 2026-12-14 FaceLab v3.3.1 后置瞳高与眼神光精准还原（`pupilY=0.54`, `hlId=7` + 眼睑定型后视线锁定）。
+  - 【通用算法与卡片更新】
+    - 在 `engine/eye_studio.py` 新增 `_gaze_catchlight_score` 并调整 `optimize_eyes_live` 流程，将 `pupilY` 与 `hlId` 扫频后移至眼睑滑块定型（步骤 3）之后、3D 下睑法线之前，直接对齐原照 `iris_vert_offset` 与居中亮眼神光位置。
+    - 按用户反馈“仅修正最新版虹膜位置”，在完整保留 V3.3 其余全部骨相/ABMX/头发 `B=8 F=12 S=2`/眉肤/卧蚕及 `KSOX FaceOver` 贴图的前提下，将 `v3_card_pure.png` 与 `v3_card_overlay.png` 更新为 `pupilY=0.54, hlId=7` 并完成从模板卡清空重载的多视角核验。
+  - 【HS2 实机复核结果】
+    - `v3_card_pure_reload.png`：`Ens=0.3841`（`ArcFace=0.3650`, `SFace=0.4129`），重载 `MAE=0.0014`。
+    - `v3_card_overlay_reload.png`：**`Ens=0.6432`**（`ArcFace=0.6592`, `SFace=0.6191`）、**`EyeScore=0.4961`**（`eyeReg` 由 0.456 升至 0.496，`noseReg=0.715`, `mouthReg=0.633`）、`NeckDE=3.62`、`MAE=0.0025`；**`iris_vert_offset=-0.080`**（对齐原照 `-0.076`）、高光 **`hl=(+0.005, -0.423, peak=147.1)`**（精准对齐原照 `(+0.010, -0.418, 184.8)`）、卧蚕 `fold_depth=24.12 / roll_relief=7.94`；经 `diag_aegyosal.png`、`skin_brow_audit_sheet.png` 与 `final_v2_vs_v3.png` 目视核验，黑眼珠贴上睑聚神感与大卧蚕及披肩发完整共存。
+    - `python -X utf8 tools/verify_v3_final.py` PASSED（`cross_head2_short sr_arc=0.9951`, `cross_head1_bob sr_arc=0.9951`，162.0 cm 融合卡重载 `162.00 cm`, `headscale=[1.0, 1.0, 1.0]`）；`python -X utf8 test_v3_ui.py` PASSED（`V3 UI & STATE INTEGRATION TEST PASSED!`）。
