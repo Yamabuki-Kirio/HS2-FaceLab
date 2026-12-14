@@ -1,3 +1,49 @@
+# HS2 FaceLab (V3.1) & BodyLab
+
+从单张正脸人像照片出发，直接在 **Honey Select 2（HS2）** 实机编辑器内进行**多阶段闭环写真度拟合**的桌面与 CLI 工具套件——包含骨相与 ABMX 骨骼拟合、写实 `EyeUnder` 虹膜/高光匹配、本机全发型库检索与 `headscale` 头包脸比例优化、眉毛解耦、抗过曝分区亚光 UV 烘培、悬停半脸对比界面，以及保头换身材的 **BodyLab** 统一合并导出。
+
+## 站在巨人的肩膀上（致谢与上游项目）
+
+本项目的实现深度依赖以下开源项目、模型与 Honey Select 2 插件生态，特此致谢并列出各自在本仓库中的实际作用：
+
+### 1. 人脸参数初始回归与统计规范
+- **[ChasonJiang/Facial-Data-Extractor (FDE)](https://github.com/ChasonJiang/Facial-Data-Extractor)**（MIT）  
+  提供单图到 HS2 的 205 维面部滑块 + 30 维 ABMX 骨骼 ONNX 回归模型（`model.onnx`）、归一化统计表（`statistical_face_data.json` / `statistical_bone_data.json` / `parameter_flags.json`）与面部裁剪规范。本项目在 [engine/fde.py](engine/fde.py) 与 [engine/vision.py](engine/vision.py) 中仅依据其公开接口独立实现 CPU 侧 OpenCV DNN 推理，并在其初值基础上构建实机 Render-to-Photo 闭环优化（不分发其二进制或权重）。
+
+### 2. Honey Select 2 插件生态与底层框架
+- **[BepInEx/BepInEx](https://github.com/BepInEx/BepInEx)**（LGPL-2.1，v5.4.21）  
+  Unity 插件注入与宿主框架，使插件 `HS2.FaceLab.dll` 得以在 `HoneySelect2.exe` 内挂载并响应编辑与拍照指令。
+- **[pardeike/Harmony (HarmonyLib)](https://github.com/pardeike/Harmony)**（MIT）  
+  运行时 IL Patch 框架，用于 [plugin/Overlay.cs](plugin/Overlay.cs) 精准拦截 `KoiSkinOverlayX.Hooks.OverlayBlit`，将叠加贴图从高光通道 `createCustomTex[1]`（`SkinCreateDetailTex`）隔离，消除塑料油光与 `FaceUnder` 泛灰问题。
+- **[IllusionMods/IllusionModdingAPI (HS2API / KKAPI)](https://github.com/IllusionMods/IllusionModdingAPI)**（LGPL-3.0，v1.35）  
+  提供 `KKAPI.Maker.MakerAPI` 编辑器状态监听与 `ChaControl` 角色生命周期接口。
+- **[ManlyMarco/KKABMX (HS2ABMX)](https://github.com/ManlyMarco/KKABMX)**（GPL-3.0，v5.0.5）  
+  提供 `BoneController` 面部/身体骨骼修改器及 `cf_J_Head` 头型比例缩放（`headscale`）。
+- **[IllusionMods/KK_Plugins — KoiSkinOverlayX (`HS2_OverlayMods`)](https://github.com/IllusionMods/KK_Plugins)**（GPL-3.0，v6.1.1.0）  
+  提供 `KoiSkinOverlayController` 多通道 UV 贴图注入接口（`FaceOver`、`FaceUnder`、`EyeUnder`、`EyeOver`、`EyebrowUnder`、`EyelineUnder`）。
+- **[IllusionMods/BepisPlugins (`ExtensibleSaveFormat` / `Sideloader`)](https://github.com/IllusionMods/BepisPlugins)**（GPL-3.0，Extended Save 19.1）  
+  支撑 `KKEx` 人物卡扩展数据持久化（保存 ABMX 与自定义 UV 贴图）及 Sideloader 发型目录兼容。
+- **[jbevain/cecil (Mono.Cecil)](https://github.com/jbevain/cecil)**（MIT）  
+  游戏程序集与插件 IL 只读审计工具，用于核验 `ChaControl`、`BlinkCtrl`、`OverlayBlit` 及 `ChaShader.PupilTex` 的实际材质/控制路径。
+
+### 3. 计算机视觉与本地 CPU 身份识别模型
+- **[Google MediaPipe (`google-ai-edge/mediapipe`)](https://github.com/google-ai-edge/mediapipe)**（Apache-2.0）  
+  提供 478 点 Face Mesh（含虹膜中心与轮廓）以及 Pose / Selfie Segmentation，支撑 40 维人脸比例几何特征、BakeMesh 三角剖分 UV 对齐、头发与眉毛遮挡分割，以及 BodyLab 身材比例提取。
+- **[InsightFace (`deepinsight/insightface`) — ArcFace ResNet50 (`w600k_r50.onnx`)](https://github.com/deepinsight/insightface)**  
+  提供 512 维人脸身份特征嵌入（双引擎融合中权重 `0.60`，并用于低清放大 `ArcFace >= 0.90` 身份门控）；模型权重需本地自行准备，未随仓库分发。
+- **[OpenCV (`opencv/opencv`) & OpenCV Zoo SFace (`opencv/opencv_zoo`)](https://github.com/opencv/opencv_zoo)**（Apache-2.0 / MIT）  
+  负责全流程 CPU ONNX/DNN 推理、LAB 色彩迁移、Sobel 五官局部梯度相似度以及 `FaceRecognizerSF`（`face_recognition_sface_2021dec.onnx`，双引擎融合权重 `0.40`）。
+
+### 4. Python 桌面与数据处理基础库
+- **PyQt5**（桌面工作台、九宫格与悬停半脸滑帘对比 UI）、**NumPy & SciPy**（正则化最小二乘与渲染闭环优化）、**Pillow**（图像/人物卡合成与视觉对比图生成）、**msgpack-python**（HS2 人物卡二进制区块解析）、**psutil**（进程与显存监控）。
+
+## 开源边界与隐私说明
+
+- 本仓库**仅包含**自研 Python 引擎、C# BepInEx 插件源码、标定差分矩阵与文档。
+- 游戏本体文件、第三方插件 DLL、ONNX 模型权重、本地发型扫描缓存 `models/hair_db.json`、个人照片与任何人物卡 PNG 均已通过 `.gitignore` 排除，不会提交到 GitHub。
+
+---
+
 # HS2 FaceLab · 本机使用指南
 
 ## 第一次使用
