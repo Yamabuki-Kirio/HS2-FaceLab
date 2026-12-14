@@ -17,7 +17,7 @@ ANGLES = [('0° 正脸', 0.0, 0.0), ('+25° 右侧', 25.0, 0.0), ('-25° 左侧'
 def default_v3_state():
     return dict(
         version=3,
-        toggles=dict(bones_locked=True, eyes=True, hair=True, brows=True, overlay=True),
+        toggles=dict(bones_locked=True, eyes=True, hair=True, brows=True, soft_tissue=True, overlay=True),
         weights=dict(skin=0.80, eye=0.88, lip=0.80, shadow_lift=0.14, brow=0.82),
         checkpoints=[],
         user_picks=[],
@@ -201,7 +201,7 @@ def run_eyes_stage(proj, freeze_bones=True):
         ids, peak = [], []
         u_cache = {}
         hair_keys = {'hairBackId', 'hairFrontId', 'hairSideId', 'hairColor', 'hairSmoothness', 'hairMetallic', 'hairSpecular',
-                     'hairFrontPos', 'hairFrontRot', 'hairSidePos', 'hairSideRot'}
+                     'hairFrontPos', 'hairFrontRot', 'hairFrontSpread', 'hairSidePos', 'hairSideRot'}
         hair_part = {hk: ap_use[hk] for hk in hair_keys if hk in ap_use}
         for k, ent in enumerate(grid[:9]):
             proj.check()
@@ -319,7 +319,7 @@ def run_brows_stage(proj):
             face_v2.apply_face_abmx, stage_dir,
         )
         hair_keys = {'hairBackId', 'hairFrontId', 'hairSideId', 'hairColor', 'hairSmoothness', 'hairMetallic', 'hairSpecular',
-                     'hairFrontPos', 'hairFrontRot', 'hairSidePos', 'hairSideRot'}
+                     'hairFrontPos', 'hairFrontRot', 'hairFrontSpread', 'hairSidePos', 'hairSideRot'}
         hair_part = {hk: ap_use[hk] for hk in hair_keys if hk in ap_use}
         ap_win = {**best_ap_open, **hair_part}
         eu_rec = _copy_asset(eye_u, proj.folder, 'eye_u') if eye_u else None
@@ -373,18 +373,18 @@ def run_overlay_stage(proj, weights=None):
         ('当前配置', sk, ey, lp, sh, br),
         ('轻透自然', max(0.45, sk - 0.14), max(0.72, ey - 0.08), max(0.54, lp - 0.10), min(0.65, sh + 0.08), br),
         ('高保真平衡', min(0.84, sk + 0.06), min(0.92, ey + 0.04), min(0.82, lp + 0.04), sh, min(0.85, br + 0.05)),
+        ('柔光清透', max(0.58, sk - 0.08), ey, lp, min(0.62, max(sh + 0.25, 0.48)), br),
         ('眼唇强化', max(0.55, sk - 0.06), min(0.94, ey + 0.06), min(0.85, lp + 0.08), sh, br),
-        ('浅阴影减龄', sk, ey, lp, min(0.75, sh + 0.16), br),
+        ('浅阴影减龄', sk, ey, lp, min(0.75, sh + 0.22), br),
         ('纯粹眉眼解耦', sk, ey, lp, sh, 0.0),
         ('全脸高融合', min(0.86, sk + 0.10), min(0.94, ey + 0.05), min(0.84, lp + 0.06), max(0.28, sh - 0.08), 0.82),
-        ('柔和雾面唇', sk, ey, max(0.48, lp - 0.16), sh, br),
     ]
 
     with maker.session(proj.iris_template(proj.iris(parent))):
         ab_use = _ensure_abmx_init(ab30)
         ap_use = ap if ap else appearance.read_appear()
         hair_keys = {'hairBackId', 'hairFrontId', 'hairSideId', 'hairColor', 'hairSmoothness', 'hairMetallic', 'hairSpecular',
-                     'hairFrontPos', 'hairFrontRot', 'hairSidePos', 'hairSideRot'}
+                     'hairFrontPos', 'hairFrontRot', 'hairFrontSpread', 'hairSidePos', 'hairSideRot'}
         ap_open = {**ap_use, 'hairFrontId': 0, 'hairSideId': 0}
         # Always bake FaceUv at headscale=reset so st.lossyScale never double-scales UV coordinates
         _sync_appear_session(proj, parent, x, z, ab_use, ap_open, eye_u=eye_u, brow_u=brow_u, hs=None, ov=None)
@@ -453,6 +453,57 @@ def run_overlay_stage(proj, weights=None):
     return proj.current['best'], ids[0]
 
 
+def run_soft_tissue_stage(proj):
+    from . import visual_audit
+    from .project import memory, uid
+    t0 = time.monotonic()
+    parent, x, z, ab30, ap, eye_u, brow_u, hs, ov = _active_seed(proj)
+    target_rgb = image(proj.folder / 'target.png')
+    seed = uuid.uuid4().int >> 96
+
+    with maker.session(proj.iris_template(proj.iris(parent))):
+        ab_use = _ensure_abmx_init(ab30)
+        ap_use = ap if ap else appearance.read_appear()
+        _sync_appear_session(proj, parent, x, z, ab_use, ap_use, eye_u=eye_u, brow_u=brow_u, hs=hs, ov=ov)
+        proj.report('V3 软组织轮廓 · 正在按原照曲率双向精修下巴与面颊')
+        best_s, best_ab, info = visual_audit.refine_soft_tissue_live(
+            target_rgb,
+            x,
+            ab_use,
+            ap_use,
+            lambda tag, s, delay: maker.render(f'v3p_st_{uid()}', s, delay),
+            face_v2.apply_face_abmx,
+            headscale=hs,
+        )
+        if info.get('skipped') or not info.get('changes'):
+            request('faceoverlay', 'clearall')
+            request('headscale', 'reset')
+            record_checkpoint(proj, 'soft_tissue', parent, proj.data['cursor'], meta={'skipped': True})
+            return parent, info
+        eu_rec = _copy_asset(eye_u, proj.folder, 'eye_u') if eye_u else None
+        bu_rec = _copy_asset(brow_u, proj.folder, 'brow_u') if brow_u else None
+        cid = proj.capture(
+            best_s,
+            [parent],
+            seed,
+            '轮廓曲率精修',
+            z,
+            abmx30=best_ab,
+            appear=ap_use,
+            overlay=ov,
+            eye_under=eu_rec,
+            brow_under=bu_rec,
+            headscale=hs,
+        )
+        peak = [memory() or 0]
+        request('faceoverlay', 'clearall')
+        request('headscale', 'reset')
+
+    _append_round(proj, parent, [cid], seed, '轮廓软组织', t0, peak)
+    record_checkpoint(proj, 'soft_tissue', cid, proj.data['cursor'], meta={'changes': info.get('changes', [])})
+    return cid, info
+
+
 def run_auto_pipeline(proj, toggles=None, weights=None):
     st = load_v3_state(proj.folder)
     tg = dict(st['toggles'])
@@ -489,6 +540,8 @@ def run_auto_pipeline(proj, toggles=None, weights=None):
         run_hair_stage(proj)
     if tg.get('brows', True) and 'brows' not in done_stages:
         run_brows_stage(proj)
+    if tg.get('soft_tissue', True) and 'soft_tissue' not in done_stages:
+        run_soft_tissue_stage(proj)
     pure_cid = proj.current['selected'][0]
     ov_cid = pure_cid
     if tg.get('overlay', True) and 'overlay' not in done_stages:

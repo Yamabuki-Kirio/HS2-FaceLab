@@ -31,14 +31,22 @@ def extract_eye_profile(target_rgb):
     pts = np.array([(lm.x * w, lm.y * h) for lm in res[0].landmark], dtype=np.float32)
 
     limbal_px, mid_px, inner_px, core_px, sclera_px = [], [], [], [], []
-    width_ratios, height_ratios, v_offsets = [], [], []
+    width_ratios, height_ratios, v_offsets, covs, lash_strs = [], [], [], [], []
     hl_offsets, hl_lumas = [], []
 
+    L_cie = cv2.cvtColor(target_rgb, cv2.COLOR_RGB2LAB)[..., 0].astype(np.float32) / 2.55
+    ck_vals = []
+    for idx in (205, 50, 425, 280):
+        cx_k, cy_k = int(round(pts[idx, 0])), int(round(pts[idx, 1]))
+        if 4 <= cx_k < w - 4 and 4 <= cy_k < h - 4:
+            ck_vals.append(L_cie[cy_k - 3:cy_k + 4, cx_k - 3:cx_k + 4].reshape(-1))
+    cheek_L_med = float(np.median(np.concatenate(ck_vals))) if ck_vals else 70.0
+
     specs = [
-        (468, 469, 471, 33, 133, 159, 145, _LEFT_EYE),
-        (473, 474, 476, 362, 263, 386, 374, _RIGHT_EYE),
+        (468, 469, 471, 33, 133, 159, 145, _LEFT_EYE, [246, 161, 160, 159, 158, 157, 173]),
+        (473, 474, 476, 362, 263, 386, 374, _RIGHT_EYE, [398, 384, 385, 386, 387, 388, 466]),
     ]
-    for c_idx, e1, e2, c_in, c_out, u_lid, l_lid, poly_idx in specs:
+    for c_idx, e1, e2, c_in, c_out, u_lid, l_lid, poly_idx, lash_idx in specs:
         cx, cy = float(pts[c_idx, 0]), float(pts[c_idx, 1])
         rad = max(4.0, 0.5 * float(np.linalg.norm(pts[e1] - pts[e2])))
         eye_w = max(8.0, float(np.linalg.norm(pts[c_in] - pts[c_out])))
@@ -48,6 +56,12 @@ def extract_eye_profile(target_rgb):
         width_ratios.append((2.0 * rad) / eye_w)
         height_ratios.append((2.0 * rad) / eye_h)
         v_offsets.append((cy - mid_lid_y) / eye_h)
+        covs.append(float(np.clip((float(pts[u_lid, 1]) - (cy - rad)) / (2.0 * rad), 0.0, 0.8)))
+
+        lm = np.zeros((h, w), dtype=np.uint8)
+        cv2.polylines(lm, [np.round(pts[lash_idx]).astype(np.int32)], False, 1, thickness=3)
+        if np.any(lm > 0):
+            lash_strs.append(max(0.0, cheek_L_med - float(np.percentile(L_cie[lm > 0], 25))) / max(cheek_L_med, 20.0))
 
         x0, x1 = max(0, int(cx - rad * 1.4)), min(w, int(cx + rad * 1.4) + 1)
         y0, y1 = max(0, int(cy - rad * 1.4)), min(h, int(cy + rad * 1.4) + 1)
@@ -115,6 +129,8 @@ def extract_eye_profile(target_rgb):
         iris_width_ratio=float(np.mean(width_ratios)),
         iris_height_ratio=float(np.mean(height_ratios)),
         iris_vert_offset=float(np.mean(v_offsets)),
+        upper_lid_iris_cov=float(np.mean(covs)) if covs else 0.18,
+        lash_edge_strength=float(np.mean(lash_strs)) if lash_strs else 0.45,
         catchlight=dict(x=float(hl_xy[0]), y=float(hl_xy[1]), peak_luma=hl_peak),
         sclera_luma=sc_luma,
         aegyosal=extract_aegyosal_profile(target_rgb),
@@ -353,6 +369,9 @@ def eye_focus_score(target_rgb, cand_rgb, target_prof, emb_t, include_aegyosal=F
         size_pen = (
             abs(cp['iris_width_ratio'] - target_prof['iris_width_ratio']) * 1.4
             + abs(cp['iris_vert_offset'] - target_prof['iris_vert_offset']) * 2.2
+            + abs(cp['iris_height_ratio'] - target_prof['iris_height_ratio']) * 0.6
+            + abs(cp.get('upper_lid_iris_cov', 0.18) - target_prof.get('upper_lid_iris_cov', 0.18)) * 1.2
+            + abs(cp.get('lash_edge_strength', 0.45) - target_prof.get('lash_edge_strength', 0.45)) * 0.55
         )
         t_mid = np.array(target_prof['iris_mid_rgb'], dtype=np.float32) / max(float(target_prof['sclera_luma']), 80.0)
         c_mid = np.array(cp['iris_mid_rgb'], dtype=np.float32) / max(float(cp['sclera_luma']), 80.0)
@@ -439,7 +458,7 @@ def optimize_eyes_live(
     emb_t = identity.dual_embedding(target_rgb)
 
     hair_keys = {'hairBackId', 'hairFrontId', 'hairSideId', 'hairColor', 'hairSmoothness', 'hairMetallic', 'hairSpecular',
-                 'hairFrontPos', 'hairFrontRot', 'hairSidePos', 'hairSideRot'}
+                 'hairFrontPos', 'hairFrontRot', 'hairFrontSpread', 'hairSidePos', 'hairSideRot'}
     def _nohair(ap):
         return {k: v for k, v in ap.items() if k not in hair_keys}
 
@@ -537,10 +556,10 @@ def optimize_eyes_live(
     # 2. Coordinate sweeps for natural eye parameters
     ap_sweeps = [
         ('blackW', [(f'{bw:.2f}', dict(blackW=bw, blackH=bw)) for bw in [0.42, 0.48, 0.54]]),
-        ('pupilW', [(f'{pw:.2f}', dict(pupilW=pw, pupilH=round(pw * 0.96, 4))) for pw in [0.60, 0.64, 0.68, 0.72]]),
+        ('pupilW', [(f'{pw:.2f}', dict(pupilW=pw, pupilH=round(pw * 0.96, 4))) for pw in [0.56, 0.60, 0.64, 0.68, 0.72]]),
         ('hlLayout', [('photo', dict(hlLayout=hl_photo)), ('center', dict(hlLayout=[0.5, 0.5, 0.5, 0.5]))]),
         ('whiteShadow', [(f'{ws:.2f}', dict(whiteShadowScale=ws)) for ws in [0.18, 0.22, 0.24, 0.28]]),
-        ('eyelashes', [(str(el), dict(eyelashesId=el)) for el in [6, 3, 5, 0]]),
+        ('eyelashes', [(str(el), dict(eyelashesId=el)) for el in [0, 3, 5, 6, 7]]),
         ('crease', [(f'{sid}_{a:.2f}', dict(eyeshadowId=sid, eyeshadowColor=[0.32, 0.22, 0.20, a])) for sid, a in [(0, 0.0), (1, 0.08), (24, 0.08)]]),
     ]
     for gname, cands in ap_sweeps:

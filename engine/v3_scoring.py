@@ -151,14 +151,32 @@ def decomposed_scores(target_rgb, cand_rgb, target_hair_prof=None, multi_angle_r
     bone_score = float(0.40 * ds['ensemble'] + 0.34 * reg.get('nose', 0.0) + 0.26 * reg.get('mouth', 0.0))
     eye_score = float(reg.get('eyes', 0.0))
     brow_score = _brow_patch_corr(target_rgb, cand_rgb)
+
+    from . import visual_audit
+    v_scores = dict(
+        hairline_score=0.5, proportion_guard_score=0.8, soft_tissue_score=0.8,
+        shading_score=0.7, eye_detail_score=0.7, overall_visual_score=0.7,
+    )
+    prop_guard_ok = True
+    try:
+        t_vp = visual_audit.extract_visual_profile(target_rgb)
+        c_vp = visual_audit.extract_visual_profile(cand_rgb)
+        v_cmp = visual_audit.compare_visual_profiles(t_vp, c_vp)
+        v_scores = v_cmp['scores']
+        prop_guard_ok = bool(v_cmp['proportion_guard_ok'])
+    except ValueError:
+        pass
+    vis_overall = float(v_scores['overall_visual_score'])
+
     overall = float(
-        0.53 * ds['ensemble']
-        + 0.14 * eye_score
-        + 0.10 * brow_score
-        + 0.10 * bone_score
-        + 0.06 * hair_iou
+        0.48 * ds['ensemble']
+        + 0.12 * eye_score
+        + 0.08 * brow_score
+        + 0.08 * bone_score
+        + 0.05 * hair_iou
         + 0.04 * skin_score
         + 0.03 * aegyosal_score
+        + 0.12 * vis_overall
     )
 
     warnings = []
@@ -188,6 +206,13 @@ def decomposed_scores(target_rgb, cand_rgb, target_hair_prof=None, multi_angle_r
         excess_undereye_gap=round(excess_ue_gap, 2),
         highlight_clip_pct=round(clip_pct, 2),
         overall=round(overall, 4),
+        hairline_score=v_scores['hairline_score'],
+        proportion_guard_score=v_scores['proportion_guard_score'],
+        soft_tissue_score=v_scores['soft_tissue_score'],
+        shading_score=v_scores['shading_score'],
+        eye_detail_score=v_scores['eye_detail_score'],
+        visual_overall=round(vis_overall, 4),
+        proportion_guard_ok=prop_guard_ok,
         guardrail_ok=(len(warnings) == 0),
         warnings=warnings,
     )

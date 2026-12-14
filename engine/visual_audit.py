@@ -1,0 +1,546 @@
+"""Generalized IPD-Normalized Visual Audit & Bidirectional Curvature Refinement."""
+import cv2
+import numpy as np
+from . import hair_head, identity
+from .vision import detectors
+
+_LEFT_OVAL = [234, 93, 132, 58, 172, 136, 150, 149, 176, 148, 152]
+_RIGHT_OVAL = [454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152]
+_LEFT_LASH = [246, 161, 160, 159, 158, 157, 173]
+_RIGHT_LASH = [398, 384, 385, 386, 387, 388, 466]
+_LEFT_EYE_POLY = [33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7]
+_RIGHT_EYE_POLY = [362, 398, 384, 385, 386, 387, 388, 466, 263, 249, 390, 373, 374, 380, 381, 382]
+_LIP_OUTER = [61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146]
+
+_GUARD_KEYS = (
+    'mid_third', 'lower_third', 'intercanthal', 'eye_width',
+    'face_width_in_eyes', 'eye_to_chin', 'eye_to_mouth',
+)
+_HAIRLINE_KEYS = ('visible_upper_third', 'fh_w_055', 'fh_w_070', 'fh_w_085', 'fh_asym', 'brow_tail_vis')
+_SOFT_KEYS = ('chin_roundness', 'cheek_fullness')
+_SHADING_KEYS = ('undereye_luma_gap', 'midface_local_contrast', 'nose_bridge_contrast', 'lip_edge_sharpness')
+_EYE_KEYS = ('iris_aperture_ratio', 'upper_lid_iris_cov', 'iris_vert_offset', 'sclera_luma', 'lash_edge_strength')
+
+ALL_METRIC_KEYS = _HAIRLINE_KEYS + _GUARD_KEYS + _SOFT_KEYS + _SHADING_KEYS + _EYE_KEYS
+
+
+def _chain_x_at_y(pts_chain, target_y):
+    ys = pts_chain[:, 1]
+    xs = pts_chain[:, 0]
+    for i in range(len(ys) - 1):
+        y0, y1 = float(ys[i]), float(ys[i + 1])
+        if (y0 <= target_y <= y1) or (y1 <= target_y <= y0):
+            denom = y1 - y0
+            if abs(denom) < 1e-4:
+                return 0.5 * (float(xs[i]) + float(xs[i + 1]))
+            t = (target_y - y0) / denom
+            return float(xs[i]) + t * (float(xs[i + 1]) - float(xs[i]))
+    idx = int(np.argmin(np.abs(ys - target_y)))
+    return float(xs[idx])
+
+
+def _forehead_widths_and_hairline(lab, hair_mask, valid_mask, oval_mask, skin_lab, eye_y, mid_x, brow_avg_y, ipd, valid_top_y):
+    h, w = lab.shape[:2]
+    # Use un-dilated skin test inside face oval while rejecting dark bang strands
+    l_diff = np.abs(lab[..., 0] - float(skin_lab[0]))
+    ab_diff = np.hypot(lab[..., 1] - float(skin_lab[1]), lab[..., 2] - float(skin_lab[2]))
+    bang_dark = (oval_mask > 0) & (lab[..., 0] < float(skin_lab[0]) - 26.0)
+    raw_skin = valid_mask & (l_diff < 46.0) & (ab_diff < 28.0) & (lab[..., 0] > float(skin_lab[0]) - 34.0)
+    fh_skin = np.where(oval_mask > 0, raw_skin & (~bang_dark), raw_skin & (~hair_mask))
+
+    # Scan upward from just above brows in central forehead band to locate true visible hairline.
+    # Require >= 22% exposed skin across the band so 1-2 wispy center strands don't block detection.
+    bx0 = max(0, int(round(mid_x - 0.35 * ipd)))
+    bx1 = min(w, int(round(mid_x + 0.35 * ipd)) + 1)
+    y_start = max(valid_top_y, int(round(brow_avg_y)) - 4)
+    y_min = max(valid_top_y, int(round(eye_y - 1.85 * ipd)))
+
+    band_frac = fh_skin[:, bx0:bx1].mean(axis=1)
+    best_y = y_start
+    gap = 0
+    for yy in range(y_start, y_min - 1, -1):
+        if band_frac[yy] >= 0.22:
+            best_y = yy
+            gap = 0
+        else:
+            gap += 1
+            if gap >= 5:
+                break
+    visible_hairline_y = float(best_y)
+
+    # Measure total contiguous forehead skin width between outer hair/temple walls at 0.55, 0.70, 0.85 IPD.
+    x_lo = max(0, int(round(mid_x - 1.15 * ipd)))
+    x_hi = min(w, int(round(mid_x + 1.15 * ipd)) + 1)
+    cx = int(round(mid_x))
+
+    def _span_at_row(yy):
+        row = fh_skin[yy]
+        # Start from the exposed forehead skin nearest mid_x (handles thin wispy center strands cleanly)
+        seed_xs = np.where(row[max(x_lo, cx - 18):min(x_hi, cx + 19)])[0]
+        if len(seed_xs) == 0:
+            return 0.0, 0.0
+        sx = int(max(x_lo, cx - 18) + seed_xs[np.argmin(np.abs((max(x_lo, cx - 18) + seed_xs) - cx))])
+        l_edge = sx
+        miss = 0
+        for x in range(sx, x_lo - 1, -1):
+            if row[x]:
+                l_edge = x
+                miss = 0
+            else:
+                miss += 1
+                if miss >= 5:
+                    break
+        r_edge = sx
+        miss = 0
+        for x in range(sx, x_hi):
+            if row[x]:
+                r_edge = x
+                miss = 0
+            else:
+                miss += 1
+                if miss >= 5:
+                    break
+        # Count actual exposed skin width + left-vs-right symmetry around mid_x
+        span_skin = float(row[l_edge:r_edge + 1].sum())
+        l_skin = float(row[l_edge:cx].sum()) / ipd
+        r_skin = float(row[cx:r_edge + 1].sum()) / ipd
+        asym = (l_skin - r_skin) / max(l_skin + r_skin, 0.25)
+        return max(0.0, span_skin) / ipd, asym
+
+    widths, asyms = [], []
+    for frac in (0.55, 0.70, 0.85):
+        yc = int(np.clip(round(eye_y - frac * ipd), valid_top_y, h - 1))
+        rows = range(max(valid_top_y, yc - 3), min(h, yc + 4))
+        pairs = [_span_at_row(yy) for yy in rows]
+        widths.append(float(np.mean([p[0] for p in pairs])) if pairs else 0.0)
+        asyms.append(float(np.mean([p[1] for p in pairs])) if pairs else 0.0)
+
+    return visible_hairline_y, widths[0], widths[1], widths[2], (float(np.mean(asyms)) if asyms else 0.0)
+
+
+def extract_visual_profile(rgb, align_cache=None):
+    """Extract universal IPD-normalized facial geometry, hairline, shading & eye-detail profile."""
+    if align_cache is None:
+        warped, pts_w, valid_mask = hair_head.align_to_hs2_frame(rgb, size=512)
+        lab = cv2.cvtColor(warped, cv2.COLOR_RGB2LAB).astype(np.float32)
+        skin_lab = hair_head._sample_cheek_lab(lab, pts_w, valid_mask)
+        oval_mask, brow_exclude, neck_box = hair_head._face_anatomy_masks(pts_w, h=512, w=512)
+        hair_mask = hair_head._segment_hair_mask(
+            warped, pts_w, valid_mask, lab=lab, skin_lab=skin_lab,
+            oval_mask=oval_mask, brow_exclude=brow_exclude, neck_box=neck_box,
+        )
+    else:
+        warped, pts_w, valid_mask, lab, skin_lab, oval_mask, brow_exclude, neck_box, hair_mask = align_cache
+
+    h, w = warped.shape[:2]
+    ipd = max(20.0, float(np.linalg.norm(pts_w[473] - pts_w[468])))
+    eye_y = 0.5 * (float(pts_w[468, 1]) + float(pts_w[473, 1]))
+    mid_x = 0.5 * (float(pts_w[468, 0]) + float(pts_w[473, 0]))
+    brow_avg_y = float(np.mean(pts_w[[105, 66, 334, 296], 1]))
+    nose_base_y = float(pts_w[2, 1])
+    chin_y = float(pts_w[152, 1])
+    mouth_mid_y = 0.5 * (float(pts_w[13, 1]) + float(pts_w[14, 1]))
+
+    v_rows = np.where(valid_mask.any(axis=1))[0]
+    valid_top_y = int(v_rows.min()) if len(v_rows) else 0
+    ys_h, _ = np.where(hair_mask)
+    crown_top_y = int(ys_h.min()) if len(ys_h) else valid_top_y
+    crown_cropped = bool(crown_top_y <= valid_top_y + 4)
+
+    vis_hl_y, fh_w_055, fh_w_070, fh_w_085, fh_asym = _forehead_widths_and_hairline(
+        lab, hair_mask, valid_mask, oval_mask, skin_lab, eye_y, mid_x, brow_avg_y, ipd, valid_top_y,
+    )
+    visible_upper_third = max(0.05, (brow_avg_y - vis_hl_y) / ipd)
+    visible_hairline_above_eye = max(0.20, (eye_y - vis_hl_y) / ipd)
+
+    # Outer eyebrow tail exposure
+    bt_vals = []
+    for idx in (70, 63, 46, 300, 293, 276):
+        px, py = int(round(pts_w[idx, 0])), int(round(pts_w[idx, 1]))
+        x0, x1 = max(0, px - 7), min(w, px + 8)
+        y0, y1 = max(0, py - 7), min(h, py + 8)
+        if x1 > x0 and y1 > y0 and valid_mask[y0:y1, x0:x1].any():
+            vis_patch = valid_mask[y0:y1, x0:x1] & (~hair_mask[y0:y1, x0:x1])
+            bt_vals.append(float(vis_patch.mean()))
+    brow_tail_vis = float(np.mean(bt_vals)) if bt_vals else 0.75
+
+    # 3-Thirds & 5-Eyes guard metrics
+    mid_third = (nose_base_y - brow_avg_y) / ipd
+    lower_third = (chin_y - nose_base_y) / ipd
+    intercanthal = float(np.linalg.norm(pts_w[362] - pts_w[133])) / ipd
+    ew_l = float(np.linalg.norm(pts_w[133] - pts_w[33]))
+    ew_r = float(np.linalg.norm(pts_w[263] - pts_w[362]))
+    eye_width_px = 0.5 * (ew_l + ew_r)
+    eye_width = eye_width_px / ipd
+    face_w_px = max(20.0, float(np.linalg.norm(pts_w[454] - pts_w[234])))
+    face_width_in_eyes = face_w_px / max(eye_width_px, 1.0)
+    eye_to_chin = (chin_y - eye_y) / ipd
+    eye_to_mouth = (mouth_mid_y - eye_y) / ipd
+
+    # Bidirectional soft-tissue contour curvature
+    l_chain = pts_w[_LEFT_OVAL]
+    r_chain = pts_w[_RIGHT_OVAL]
+    y_c1 = chin_y - 0.14 * max(12.0, chin_y - mouth_mid_y)
+    y_c2 = chin_y - 0.28 * max(12.0, chin_y - mouth_mid_y)
+    w_c1 = abs(_chain_x_at_y(r_chain, y_c1) - _chain_x_at_y(l_chain, y_c1)) / face_w_px
+    w_c2 = abs(_chain_x_at_y(r_chain, y_c2) - _chain_x_at_y(l_chain, y_c2)) / face_w_px
+    chin_roundness = 0.55 * w_c1 + 0.45 * w_c2
+    cheek_fullness = (
+        0.5 * (float(np.linalg.norm(pts_w[361] - pts_w[132])) + float(np.linalg.norm(pts_w[397] - pts_w[172])))
+        / face_w_px
+    )
+
+    # Local shading & contrast in CIE L* [0..100]
+    L_cie = lab[..., 0] / 2.55
+    ue_vals, ck_vals = [], []
+    for idx in (111, 117, 118, 340, 346, 347):
+        x, y = int(round(pts_w[idx, 0])), int(round(pts_w[idx, 1]))
+        if 3 <= x < w - 3 and 3 <= y < h - 3 and valid_mask[y, x]:
+            ue_vals.append(L_cie[y - 2:y + 3, x - 2:x + 3].reshape(-1))
+    for idx in (205, 50, 425, 280):
+        x, y = int(round(pts_w[idx, 0])), int(round(pts_w[idx, 1]))
+        if 4 <= x < w - 4 and 4 <= y < h - 4 and valid_mask[y, x]:
+            ck_vals.append(L_cie[y - 3:y + 4, x - 3:x + 4].reshape(-1))
+    undereye_luma_gap = (
+        max(-5.0, float(np.median(np.concatenate(ck_vals)) - np.median(np.concatenate(ue_vals))))
+        if (ue_vals and ck_vals) else 0.0
+    )
+
+    yy_g, xx_g = np.mgrid[0:h, 0:w]
+    mf_mask = (
+        (oval_mask > 0)
+        & valid_mask
+        & (yy_g >= int(eye_y + 0.18 * ipd))
+        & (yy_g <= int(mouth_mid_y))
+        & (np.abs(xx_g - mid_x) > 0.12 * ipd)
+    )
+    cheek_occ_zone = (
+        (oval_mask > 0)
+        & valid_mask
+        & (yy_g >= int(eye_y + 0.18 * ipd))
+        & (yy_g <= int(mouth_mid_y))
+        & (np.abs(xx_g - mid_x) >= 0.24 * ipd)
+        & (np.abs(xx_g - mid_x) <= 0.88 * ipd)
+    )
+    cheek_hair_occ = (
+        float((hair_mask | (lab[..., 0] < float(skin_lab[0]) - 36.0))[cheek_occ_zone].mean())
+        if np.any(cheek_occ_zone) else 0.0
+    )
+    hp_L = np.abs(L_cie - cv2.GaussianBlur(L_cie, (0, 0), 9.0))
+    midface_local_contrast = float(hp_L[mf_mask].mean()) if np.any(mf_mask) else 2.0
+
+    # Nose bridge vs adjacent nasal wall contrast
+    br_vals, side_vals = [], []
+    for idx in (6, 197, 195, 5):
+        nx, ny = int(round(pts_w[idx, 0])), int(round(pts_w[idx, 1]))
+        if 2 <= nx < w - 2 and 2 <= ny < h - 2:
+            br_vals.append(float(L_cie[ny - 1:ny + 2, nx - 2:nx + 3].mean()))
+        for sgn in (-1.0, 1.0):
+            sx = int(round(pts_w[idx, 0] + sgn * 0.14 * ipd))
+            if 2 <= sx < w - 2 and 2 <= ny < h - 2:
+                side_vals.append(float(L_cie[ny - 2:ny + 3, sx - 2:sx + 3].mean()))
+    nose_bridge_contrast = max(0.0, (max(br_vals) - min(side_vals))) if (br_vals and side_vals) else 0.0
+
+    # Lip outer contour edge sharpness
+    gx = cv2.Sobel(L_cie, cv2.CV_32F, 1, 0, ksize=3) * 0.25
+    gy = cv2.Sobel(L_cie, cv2.CV_32F, 0, 1, ksize=3) * 0.25
+    gmag = np.hypot(gx, gy)
+    lip_band = np.zeros((h, w), dtype=np.uint8)
+    cv2.polylines(lip_band, [np.round(pts_w[_LIP_OUTER]).astype(np.int32)], True, 1, thickness=3)
+    lip_edge_sharpness = float(gmag[lip_band > 0].mean()) if np.any(lip_band > 0) else 2.0
+
+    # Eye-detail metrics
+    specs = [
+        (468, 469, 471, 33, 133, 159, 145, _LEFT_EYE_POLY, _LEFT_LASH),
+        (473, 474, 476, 362, 263, 386, 374, _RIGHT_EYE_POLY, _RIGHT_LASH),
+    ]
+    ap_ratios, covs, v_offs, sc_lumas, lash_strs = [], [], [], [], []
+    cheek_L_med = float(np.median(np.concatenate(ck_vals))) if ck_vals else 70.0
+    for c_i, e1, e2, c_in, c_out, u_lid, l_lid, poly_idx, lash_idx in specs:
+        cx_e, cy_e = float(pts_w[c_i, 0]), float(pts_w[c_i, 1])
+        rad = max(3.5, 0.5 * float(np.linalg.norm(pts_w[e1] - pts_w[e2])))
+        eh = max(3.0, abs(float(pts_w[l_lid, 1] - pts_w[u_lid, 1])))
+        ap_ratios.append((2.0 * rad) / eh)
+        cov = float(np.clip((float(pts_w[u_lid, 1]) - (cy_e - rad)) / (2.0 * rad), 0.0, 0.8))
+        covs.append(cov)
+        mid_ly = 0.5 * (float(pts_w[u_lid, 1]) + float(pts_w[l_lid, 1]))
+        v_offs.append((cy_e - mid_ly) / eh)
+
+        ex0, ex1 = max(0, int(cx_e - rad * 1.4)), min(w, int(cx_e + rad * 1.4) + 1)
+        ey0, ey1 = max(0, int(cy_e - rad * 1.4)), min(h, int(cy_e + rad * 1.4) + 1)
+        if ex1 > ex0 and ey1 > ey0:
+            py_g, px_g = np.mgrid[ey0:ey1, ex0:ex1]
+            rr = np.hypot(px_g - cx_e, py_g - cy_e) / rad
+            em = np.zeros((ey1 - ey0, ex1 - ex0), dtype=np.uint8)
+            cv2.fillPoly(em, [np.round(pts_w[poly_idx] - np.array([ex0, ey0])).astype(np.int32)], 1)
+            sc = warped[ey0:ey1, ex0:ex1][(em > 0) & (rr >= 1.05)].astype(np.float32)
+            if len(sc) >= 4:
+                sc_l = sc[:, 0] * 0.299 + sc[:, 1] * 0.587 + sc[:, 2] * 0.114
+                sc_lumas.append(float(np.percentile(sc_l, 75)))
+
+        # Upper lash dark edge strength normalized by cheek luminance
+        l_pts = np.round(pts_w[lash_idx]).astype(np.int32)
+        lm = np.zeros((h, w), dtype=np.uint8)
+        cv2.polylines(lm, [l_pts], False, 1, thickness=3)
+        if np.any(lm > 0):
+            # Compare upper lash darkness relative to cheek L*
+            lash_drop = max(0.0, cheek_L_med - float(np.percentile(L_cie[lm > 0], 25))) / max(cheek_L_med, 20.0)
+            lash_strs.append(lash_drop)
+
+    return dict(
+        ipd=round(ipd, 2),
+        crown_cropped=crown_cropped,
+        crown_top_y=int(crown_top_y),
+        valid_top_y=int(valid_top_y),
+        visible_hairline_y=round(vis_hl_y, 2),
+        visible_upper_third=round(float(visible_upper_third), 4),
+        visible_hairline_above_eye=round(float(visible_hairline_above_eye), 4),
+        fh_w_055=round(float(fh_w_055), 4),
+        fh_w_070=round(float(fh_w_070), 4),
+        fh_w_085=round(float(fh_w_085), 4),
+        fh_asym=round(float(fh_asym), 4),
+        brow_tail_vis=round(float(brow_tail_vis), 4),
+        mid_third=round(float(mid_third), 4),
+        lower_third=round(float(lower_third), 4),
+        intercanthal=round(float(intercanthal), 4),
+        eye_width=round(float(eye_width), 4),
+        face_width_in_eyes=round(float(face_width_in_eyes), 4),
+        eye_to_chin=round(float(eye_to_chin), 4),
+        eye_to_mouth=round(float(eye_to_mouth), 4),
+        chin_roundness=round(float(chin_roundness), 4),
+        cheek_fullness=round(float(cheek_fullness), 4),
+        undereye_luma_gap=round(float(undereye_luma_gap), 4),
+        midface_local_contrast=round(float(midface_local_contrast), 4),
+        nose_bridge_contrast=round(float(nose_bridge_contrast), 4),
+        lip_edge_sharpness=round(float(lip_edge_sharpness), 4),
+        iris_aperture_ratio=round(float(np.mean(ap_ratios)) if ap_ratios else 1.2, 4),
+        upper_lid_iris_cov=round(float(np.mean(covs)) if covs else 0.18, 4),
+        iris_vert_offset=round(float(np.mean(v_offs)) if v_offs else -0.05, 4),
+        sclera_luma=round(float(np.mean(sc_lumas)) if sc_lumas else 185.0, 2),
+        lash_edge_strength=round(float(np.mean(lash_strs)) if lash_strs else 0.45, 4),
+        cheek_hair_occ=round(float(cheek_hair_occ), 4),
+    )
+
+
+def compare_visual_profiles(target_prof, cand_prof):
+    """Compare target vs candidate visual profiles symmetrically (signed deltas = cand - target)."""
+    deltas = {}
+    for k in ALL_METRIC_KEYS:
+        if k in target_prof and k in cand_prof:
+            deltas[k] = round(float(cand_prof[k]) - float(target_prof[k]), 4)
+
+    def _s(key, scale):
+        return max(0.0, 1.0 - abs(deltas.get(key, 0.0)) / float(scale))
+
+    hairline_score = (
+        0.32 * _s('visible_upper_third', 0.35)
+        + 0.16 * _s('fh_w_055', 0.55)
+        + 0.16 * _s('fh_w_070', 0.55)
+        + 0.13 * _s('fh_w_085', 0.55)
+        + 0.15 * _s('fh_asym', 0.25)
+        + 0.08 * _s('brow_tail_vis', 0.45)
+    )
+    proportion_guard_score = (
+        0.22 * _s('mid_third', 0.12)
+        + 0.22 * _s('lower_third', 0.12)
+        + 0.16 * _s('intercanthal', 0.09)
+        + 0.16 * _s('eye_width', 0.08)
+        + 0.10 * _s('face_width_in_eyes', 0.65)
+        + 0.14 * _s('eye_to_chin', 0.15)
+    )
+    soft_tissue_score = 0.55 * _s('chin_roundness', 0.10) + 0.45 * _s('cheek_fullness', 0.08)
+    shading_score = (
+        0.35 * _s('undereye_luma_gap', 7.0)
+        + 0.25 * _s('midface_local_contrast', 2.2)
+        + 0.22 * _s('nose_bridge_contrast', 8.0)
+        + 0.18 * _s('lip_edge_sharpness', 3.0)
+    )
+    eye_detail_score = (
+        0.26 * _s('iris_aperture_ratio', 0.35)
+        + 0.24 * _s('upper_lid_iris_cov', 0.18)
+        + 0.20 * _s('iris_vert_offset', 0.15)
+        + 0.12 * _s('sclera_luma', 45.0)
+        + 0.18 * _s('lash_edge_strength', 0.25)
+    )
+    overall = (
+        0.28 * hairline_score
+        + 0.24 * proportion_guard_score
+        + 0.16 * soft_tissue_score
+        + 0.16 * shading_score
+        + 0.16 * eye_detail_score
+    )
+
+    guard_ok = bool(
+        abs(deltas.get('mid_third', 0.0)) <= 0.045
+        and abs(deltas.get('lower_third', 0.0)) <= 0.045
+        and abs(deltas.get('intercanthal', 0.0)) <= 0.035
+        and abs(deltas.get('eye_width', 0.0)) <= 0.030
+        and abs(deltas.get('eye_to_chin', 0.0)) <= 0.055
+    )
+
+    tols = [
+        ('visible_upper_third', 0.08, '可见上庭'),
+        ('fh_w_055', 0.18, '额宽0.55'),
+        ('fh_w_070', 0.18, '额宽0.70'),
+        ('fh_w_085', 0.18, '额宽0.85'),
+        ('chin_roundness', 0.030, '下巴圆度'),
+        ('cheek_fullness', 0.025, '面颊饱满度'),
+        ('undereye_luma_gap', 2.0, '眼下暗差'),
+        ('nose_bridge_contrast', 2.5, '鼻梁对比'),
+        ('upper_lid_iris_cov', 0.06, '上睑遮瞳'),
+        ('lash_edge_strength', 0.10, '睫毛边缘'),
+    ]
+    diags = []
+    for k, tol, label in tols:
+        d = deltas.get(k, 0.0)
+        if abs(d) > tol:
+            diags.append(f'{label}: {d:+.3f}')
+
+    return dict(
+        deltas=deltas,
+        scores=dict(
+            hairline_score=round(float(hairline_score), 4),
+            proportion_guard_score=round(float(proportion_guard_score), 4),
+            soft_tissue_score=round(float(soft_tissue_score), 4),
+            shading_score=round(float(shading_score), 4),
+            eye_detail_score=round(float(eye_detail_score), 4),
+            overall_visual_score=round(float(overall), 4),
+        ),
+        proportion_guard_ok=guard_ok,
+        diagnostics=diags,
+    )
+
+
+def refine_soft_tissue_live(
+    target_rgb,
+    init_sliders,
+    init_abmx,
+    init_ap,
+    render_fn,
+    apply_abmx_fn,
+    headscale=None,
+):
+    """Bidirectional curvature-driven chin & cheek refinement guarded by 3-thirds & 5-eyes."""
+    from .vision import image as load_img
+
+    t_prof = extract_visual_profile(target_rgb)
+    emb_t = identity.dual_embedding(target_rgb)
+
+    best_s = np.asarray(init_sliders, dtype=np.float32).copy()
+    best_ab = {k: np.asarray(v, dtype=np.float32).copy() for k, v in init_abmx.items()}
+
+    def _eval(tag, s_val, ab_val):
+        apply_abmx_fn(ab_val)
+        p = render_fn(tag, s_val, 0.16)
+        rr = load_img(p)
+        cp = extract_visual_profile(rr)
+        cmp_res = compare_visual_profiles(t_prof, cp)
+        ds = identity.dual_similarity(identity.dual_embedding(rr), emb_t) or dict(ensemble=0.0)
+        return cp, cmp_res, float(ds['ensemble']), p
+
+    base_cp, base_cmp, base_ens, _ = _eval('st_base', best_s, best_ab)
+    d_chin = base_cmp['deltas'].get('chin_roundness', 0.0)
+    d_cheek = base_cmp['deltas'].get('cheek_fullness', 0.0)
+    if abs(d_chin) <= 0.030 and abs(d_cheek) <= 0.025:
+        return best_s, best_ab, dict(skipped=True, base_cmp=base_cmp, changes=[])
+
+    base_mid = float(base_cp['mid_third'])
+    base_low = float(base_cp['lower_third'])
+    base_ew = float(base_cp['eye_width'])
+    base_ic = float(base_cp['intercanthal'])
+    best_soft = float(base_cmp['scores']['soft_tissue_score'])
+    best_ens = base_ens
+    best_cmp = base_cmp
+    changes = []
+
+    def _guard_ok(cp, ens):
+        if ens < base_ens - 0.015:
+            return False
+        if abs(float(cp['mid_third']) - base_mid) > 0.022:
+            return False
+        if abs(float(cp['lower_third']) - base_low) > 0.022:
+            return False
+        if abs(float(cp['eye_width']) - base_ew) > 0.015:
+            return False
+        if abs(float(cp['intercanthal']) - base_ic) > 0.015:
+            return False
+        return True
+
+    # 1. Chin width & ChinTip soft-tissue curvature (only when |d_chin| > 0.030; strictly reduces |d_chin|)
+    if abs(best_cmp['deltas'].get('chin_roundness', 0.0)) > 0.030:
+        for d8 in (-0.16, -0.08, 0.08, 0.16):
+            cand_s = best_s.copy()
+            cand_s[8] = float(np.clip(best_s[8] + d8, 0.12, 0.85))
+            if abs(cand_s[8] - best_s[8]) < 1e-3:
+                continue
+            cp, cmp_r, ens, _ = _eval(f'st_s8_{d8:+.2f}', cand_s, best_ab)
+            cur_dc = abs(best_cmp['deltas'].get('chin_roundness', 0.0))
+            new_dc = abs(cmp_r['deltas'].get('chin_roundness', 0.0))
+            if (
+                _guard_ok(cp, ens)
+                and new_dc < cur_dc - 0.004
+                and cmp_r['scores']['soft_tissue_score'] > best_soft + 0.004
+            ):
+                best_s, best_soft, best_ens, best_cmp = cand_s, cmp_r['scores']['soft_tissue_score'], ens, cmp_r
+                changes.append(f's8={cand_s[8]:.3f}')
+
+        for dx, dy in ((0.05, -0.04), (-0.05, 0.04), (0.04, 0.0), (-0.04, 0.0)):
+            if abs(best_cmp['deltas'].get('chin_roundness', 0.0)) <= 0.030:
+                break
+            cand_ab = {k: v.copy() for k, v in best_ab.items()}
+            vec = cand_ab.get('cf_J_ChinTip_s', np.array([1, 1, 1, 1, 0, 0, 0, 0, 0, 0], np.float32)).copy()
+            vec[0] = float(np.clip(vec[0] + dx, 0.92, 1.12))
+            vec[1] = float(np.clip(vec[1] + dy, 0.92, 1.12))
+            cand_ab['cf_J_ChinTip_s'] = vec
+            cp, cmp_r, ens, _ = _eval(f'st_ctip_{dx:+.2f}_{dy:+.2f}', best_s, cand_ab)
+            cur_dc = abs(best_cmp['deltas'].get('chin_roundness', 0.0))
+            new_dc = abs(cmp_r['deltas'].get('chin_roundness', 0.0))
+            if (
+                _guard_ok(cp, ens)
+                and new_dc < cur_dc - 0.004
+                and cmp_r['scores']['soft_tissue_score'] > best_soft + 0.004
+            ):
+                best_ab, best_soft, best_ens, best_cmp = cand_ab, cmp_r['scores']['soft_tissue_score'], ens, cmp_r
+                changes.append(f'ChinTip=({vec[0]:.3f},{vec[1]:.3f})')
+
+    # 2. Lower & upper cheek fullness (only when |d_cheek| > 0.025; strictly reduces |d_cheek|)
+    if abs(best_cmp['deltas'].get('cheek_fullness', 0.0)) > 0.025:
+        for dx in (-0.05, 0.05):
+            cand_ab = {k: v.copy() for k, v in best_ab.items()}
+            for bn in ('cf_J_CheekLow_L', 'cf_J_CheekLow_R'):
+                vec = cand_ab.get(bn, np.array([1, 1, 1, 1, 0, 0, 0, 0, 0, 0], np.float32)).copy()
+                vec[0] = float(np.clip(vec[0] + dx, 0.90, 1.14))
+                cand_ab[bn] = vec
+            cp, cmp_r, ens, _ = _eval(f'st_cklo_{dx:+.2f}', best_s, cand_ab)
+            cur_dk = abs(best_cmp['deltas'].get('cheek_fullness', 0.0))
+            new_dk = abs(cmp_r['deltas'].get('cheek_fullness', 0.0))
+            if (
+                _guard_ok(cp, ens)
+                and new_dk < cur_dk - 0.004
+                and cmp_r['scores']['soft_tissue_score'] > best_soft + 0.004
+            ):
+                best_ab, best_soft, best_ens, best_cmp = cand_ab, cmp_r['scores']['soft_tissue_score'], ens, cmp_r
+                changes.append(f'CheekLowX{dx:+.2f}')
+
+        for dx, dz in ((0.04, 0.03), (-0.04, -0.03)):
+            if abs(best_cmp['deltas'].get('cheek_fullness', 0.0)) <= 0.025:
+                break
+            cand_ab = {k: v.copy() for k, v in best_ab.items()}
+            for bn in ('cf_J_CheekUp_L', 'cf_J_CheekUp_R'):
+                vec = cand_ab.get(bn, np.array([1, 1, 1, 1, 0, 0, 0, 0, 0, 0], np.float32)).copy()
+                vec[0] = float(np.clip(vec[0] + dx, 0.92, 1.12))
+                vec[2] = float(np.clip(vec[2] + dz, 0.92, 1.12))
+                cand_ab[bn] = vec
+            cp, cmp_r, ens, _ = _eval(f'st_ckup_{dx:+.2f}', best_s, cand_ab)
+            cur_dk = abs(best_cmp['deltas'].get('cheek_fullness', 0.0))
+            new_dk = abs(cmp_r['deltas'].get('cheek_fullness', 0.0))
+            if (
+                _guard_ok(cp, ens)
+                and new_dk < cur_dk - 0.004
+                and cmp_r['scores']['soft_tissue_score'] > best_soft + 0.004
+            ):
+                best_ab, best_soft, best_ens, best_cmp = cand_ab, cmp_r['scores']['soft_tissue_score'], ens, cmp_r
+                changes.append(f'CheekUpXZ{dx:+.2f}')
+
+    apply_abmx_fn(best_ab)
+    return best_s, best_ab, dict(skipped=False, base_cmp=base_cmp, final_cmp=best_cmp, changes=changes)

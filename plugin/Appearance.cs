@@ -207,9 +207,12 @@ public sealed partial class FaceLab {
         sb.AppendLine("hairMetallic=" + hp[0].metallic.ToString("R", Inv));
         sb.AppendLine("hairSpecular=" + FmtColor(hp[0].specular));
         ChaFileHair.PartsInfo.BundleInfo bi;
-        if (hp.Length > 1 && hp[1].dictBundle != null && hp[1].dictBundle.TryGetValue(0, out bi)) {
-            sb.AppendLine("hairFrontPos=" + FmtVec3(bi.moveRate));
-            sb.AppendLine("hairFrontRot=" + FmtVec3(bi.rotRate));
+        if (hp.Length > 1 && hp[1].dictBundle != null) {
+            sb.AppendLine("hairFrontBundles=" + hp[1].dictBundle.Count.ToString(Inv));
+            if (hp[1].dictBundle.TryGetValue(0, out bi)) {
+                sb.AppendLine("hairFrontPos=" + FmtVec3(bi.moveRate));
+                sb.AppendLine("hairFrontRot=" + FmtVec3(bi.rotRate));
+            }
         }
         if (hp.Length > 2 && hp[2].dictBundle != null && hp[2].dictBundle.TryGetValue(0, out bi)) {
             sb.AppendLine("hairSidePos=" + FmtVec3(bi.moveRate));
@@ -372,17 +375,65 @@ public sealed partial class FaceLab {
                 c.ChangeSettingHairSpecular(i);
             }
         }
-        if (kv.TryGetValue("hairFrontPos", out val) && c.fileHair.parts.Length > 1) {
-            c.SetHairCorrectPosValue(1, 0, ParseVec3(val), 0);
+        if (c.fileHair.parts.Length > 1 && c.fileHair.parts[1].dictBundle != null) {
+            var db = c.fileHair.parts[1].dictBundle;
+            bool chgPos = false, chgRot = false;
+            Vector3 basePos = Vector3.zero;
+            bool hasBasePos = false;
+            if (kv.TryGetValue("hairFrontPos", out val)) {
+                basePos = ParseVec3(val);
+                basePos = new Vector3(Mathf.Clamp01(basePos.x), Mathf.Clamp01(basePos.y), Mathf.Clamp01(basePos.z));
+                hasBasePos = true;
+                var keys = new List<int>(db.Keys);
+                foreach (int bid in keys) db[bid].moveRate = basePos;
+                chgPos = true;
+            }
+            if (kv.TryGetValue("hairFrontRot", out val)) {
+                Vector3 v = ParseVec3(val);
+                v = new Vector3(Mathf.Clamp01(v.x), Mathf.Clamp01(v.y), Mathf.Clamp01(v.z));
+                var keys = new List<int>(db.Keys);
+                foreach (int bid in keys) db[bid].rotRate = v;
+                chgRot = true;
+            }
+            if (kv.TryGetValue("hairFrontSpread", out val) && db.Count >= 2) {
+                float sp = Mathf.Clamp(float.Parse(val, Inv), -0.5f, 0.5f);
+                var keys = new List<int>(db.Keys);
+                keys.Sort();
+                for (int bi_idx = 0; bi_idx < keys.Count; bi_idx++) {
+                    int bid = keys[bi_idx];
+                    float sgn = (bi_idx % 2 == 0) ? -1f : 1f;
+                    Vector3 curP = hasBasePos ? basePos : db[bid].moveRate;
+                    curP.x = Mathf.Clamp01(curP.x + sgn * sp);
+                    db[bid].moveRate = curP;
+                    Vector3 curR = db[bid].rotRate;
+                    curR.z = Mathf.Clamp01(curR.z + sgn * sp * 0.5f);
+                    db[bid].rotRate = curR;
+                }
+                chgPos = true;
+                chgRot = true;
+            }
+            if (chgPos) c.ChangeSettingHairCorrectPosAll(1);
+            if (chgRot) c.ChangeSettingHairCorrectRotAll(1);
         }
-        if (kv.TryGetValue("hairFrontRot", out val) && c.fileHair.parts.Length > 1) {
-            c.SetHairCorrectRotValue(1, 0, ParseVec3(val), 0);
-        }
-        if (kv.TryGetValue("hairSidePos", out val) && c.fileHair.parts.Length > 2) {
-            c.SetHairCorrectPosValue(2, 0, ParseVec3(val), 0);
-        }
-        if (kv.TryGetValue("hairSideRot", out val) && c.fileHair.parts.Length > 2) {
-            c.SetHairCorrectRotValue(2, 0, ParseVec3(val), 0);
+        if (c.fileHair.parts.Length > 2 && c.fileHair.parts[2].dictBundle != null) {
+            var db2 = c.fileHair.parts[2].dictBundle;
+            bool chgPos2 = false, chgRot2 = false;
+            if (kv.TryGetValue("hairSidePos", out val)) {
+                Vector3 v = ParseVec3(val);
+                v = new Vector3(Mathf.Clamp01(v.x), Mathf.Clamp01(v.y), Mathf.Clamp01(v.z));
+                var keys = new List<int>(db2.Keys);
+                foreach (int bid in keys) db2[bid].moveRate = v;
+                chgPos2 = true;
+            }
+            if (kv.TryGetValue("hairSideRot", out val)) {
+                Vector3 v = ParseVec3(val);
+                v = new Vector3(Mathf.Clamp01(v.x), Mathf.Clamp01(v.y), Mathf.Clamp01(v.z));
+                var keys = new List<int>(db2.Keys);
+                foreach (int bid in keys) db2[bid].rotRate = v;
+                chgRot2 = true;
+            }
+            if (chgPos2) c.ChangeSettingHairCorrectPosAll(2);
+            if (chgRot2) c.ChangeSettingHairCorrectRotAll(2);
         }
         if (restore != null) ForceEyesOpen(c);
         return AppearRead(c);

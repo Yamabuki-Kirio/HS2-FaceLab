@@ -607,11 +607,15 @@ def build_regional_face_overlay(
 
     use_photo_brows = (brow_opacity is not None and float(brow_opacity) > 0.15) or (not exclude_brows)
     t_in, sr_used, sr_arc = enhance_lowres_cpu(target_rgb)
-    from . import eye_studio
+    from . import eye_studio, visual_audit
     try:
         aeg_prof = eye_studio.extract_aegyosal_profile(t_in)
     except Exception:
         aeg_prof = dict(fold_depth=6.0, roll_relief=2.0, strength=0.0)
+    try:
+        t_vp = visual_audit.extract_visual_profile(t_in)
+    except Exception:
+        t_vp = None
     warped, pr = warp_photo_to_render(_preprocess_target(t_in), hs2_rgb)
     clean_warped = inpaint_hair_strands(warped, pr, include_brows=use_photo_brows)
 
@@ -736,6 +740,22 @@ def build_regional_face_overlay(
         skin_roi = roi_eval
     spatial_fb = (base_mask > 0.25).astype(np.float32)
 
+    # Precompute target-driven inverse shading masks (under-eye below aegyo-sal & nasal sides)
+    ue_comp_m = np.zeros((h, w), dtype=np.float32)
+    for s_pts in (
+        pr[[111, 117, 118, 119, 120, 121]] + np.array([0.0, 9.0], np.float32),
+        pr[[340, 346, 347, 348, 349, 350]] + np.array([0.0, 9.0], np.float32),
+    ):
+        cv2.polylines(ue_comp_m, [np.round(s_pts).astype(np.int32)], False, 1.0, thickness=6)
+    ue_comp_m = cv2.GaussianBlur(ue_comp_m, (15, 15), 4.5) * (1.0 - 0.75 * aeg_str)
+
+    nose_side_m = np.zeros((h, w), dtype=np.float32)
+    ipd_pr = max(20.0, float(np.linalg.norm(pr[473] - pr[468])))
+    for sgn in (-1.0, 1.0):
+        ns_pts = pr[[6, 197, 195, 5]] + np.array([sgn * 0.14 * ipd_pr, 0.0], np.float32)
+        cv2.polylines(nose_side_m, [np.round(ns_pts).astype(np.int32)], False, 1.0, thickness=6)
+    nose_side_m = cv2.GaussianBlur(nose_side_m, (15, 15), 4.5)
+
     src_lab = albedo_lab.copy()
     rmse_hist = []
     best_rmse = float('inf')
@@ -767,7 +787,18 @@ def build_regional_face_overlay(
         db_glob = float(np.clip(0.65 * d_glob[2], -10.0, 10.0))
         dL_sp = np.clip(0.30 * cv2.GaussianBlur(err_lab[..., 0], (0, 0), 14.0), -6.0, 6.0) * spatial_fb * (1.0 - 0.75 * feat_keep)
 
-        src_lab[..., 0] = np.clip(src_lab[..., 0] * l_mult + dL_sp, 8.0, 245.0)
+        # Render-aware adaptive inverse shading lift strictly for excess 3D under-eye / nose-wall shadow over target
+        dL_inv = 0.0
+        if t_vp is not None:
+            try:
+                r_vp = visual_audit.extract_visual_profile(np.round(np.clip(R_k, 0.0, 255.0)).astype(np.uint8))
+                ex_ue = max(0.0, float(r_vp['undereye_luma_gap']) - float(t_vp['undereye_luma_gap']) - 0.8)
+                ex_nb = max(0.0, float(r_vp['nose_bridge_contrast']) - float(t_vp['nose_bridge_contrast']) - 1.5)
+                dL_inv = min(10.0, ex_ue * 1.15) * ue_comp_m + min(8.0, ex_nb * 0.85) * nose_side_m
+            except Exception:
+                dL_inv = 0.0
+
+        src_lab[..., 0] = np.clip(src_lab[..., 0] * l_mult + dL_sp + dL_inv, 8.0, 245.0)
         src_lab[..., 1] = np.clip(src_lab[..., 1] + da_glob * (0.4 + 0.6 * eff_alpha), 90.0, 175.0)
         src_lab[..., 2] = np.clip(src_lab[..., 2] + db_glob * (0.4 + 0.6 * eff_alpha), 95.0, 185.0)
     else:

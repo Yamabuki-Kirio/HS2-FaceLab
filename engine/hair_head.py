@@ -157,12 +157,18 @@ def _brow_visibility_and_density(warped_rgb, lab, pts_w, valid_mask, skin_lab, o
 
 
 def extract_head_hair_profile(target_rgb):
-    """Extract target hair contour, cranium ratio, cheek wrap, forehead density, brow visibility, length, color & gloss."""
+    """Extract target hair contour, cranium ratio, true hairline, 3-band forehead widths, color & gloss."""
+    from . import visual_audit
+
     warped, pts_w, valid_mask = align_to_hs2_frame(target_rgb, size=512)
     lab = cv2.cvtColor(warped, cv2.COLOR_RGB2LAB).astype(np.float32)
     skin_lab = _sample_cheek_lab(lab, pts_w, valid_mask)
     oval_mask, brow_exclude, neck_box = _face_anatomy_masks(pts_w, h=512, w=512)
     hair_mask = _segment_hair_mask(warped, pts_w, valid_mask, lab=lab, skin_lab=skin_lab, oval_mask=oval_mask, brow_exclude=brow_exclude, neck_box=neck_box)
+    vp = visual_audit.extract_visual_profile(
+        target_rgb,
+        align_cache=(warped, pts_w, valid_mask, lab, skin_lab, oval_mask, brow_exclude, neck_box, hair_mask),
+    )
 
     chin_y = float(pts_w[152, 1])
     forehead_y = float(pts_w[10, 1])
@@ -193,10 +199,10 @@ def extract_head_hair_profile(target_rgb):
     below_chin_occ = float((hair_mask[370:490, :] & (~neck_box[370:490, :])).mean())
     lower_occ = [round(jaw_band_occ, 4), round(below_chin_occ, 4)]
 
-    # Measure high-frequency horizontal dither/straw noise in lower outer hair (y >= 280)
+    # Measure high-frequency horizontal dither/straw noise in outer hair boundary (temple to shoulders)
     gray = cv2.cvtColor(warped, cv2.COLOR_RGB2GRAY).astype(np.float32)
     dx_hf = np.abs(gray[:, 1:] - gray[:, :-1])
-    low_m = hair_mask[:, :-1] & (np.arange(512)[:, None] >= 280)
+    low_m = hair_mask[:, :-1] & (oval_mask[:, :-1] == 0) & (np.arange(512)[:, None] >= 120)
     dither_noise = float(dx_hf[low_m].mean()) if np.any(low_m) else 0.0
 
     # Sample hair RGB & specular sheen estimate from crown band
@@ -241,6 +247,13 @@ def extract_head_hair_profile(target_rgb):
         hair_rgb=[round(float(x), 1) for x in hair_rgb],
         hair_color_01=hair_c01,
         hair_smoothness_init=round(gloss_est, 3),
+        crown_cropped=bool(vp['crown_cropped']),
+        visible_upper_third=float(vp['visible_upper_third']),
+        fh_widths=[float(vp['fh_w_055']), float(vp['fh_w_070']), float(vp['fh_w_085'])],
+        fh_asym=float(vp['fh_asym']),
+        brow_tail_vis=float(vp['brow_tail_vis']),
+        cheek_hair_occ=float(vp.get('cheek_hair_occ', 0.0)),
+        visual_profile=vp,
     )
 
 
@@ -333,7 +346,7 @@ def _hair_combo_score(target_prof, cand_rgb, emb_t):
         fh_match = 1.0 - min(1.0, 0.60 * fd_err + 0.40 * cw_err)
         brow_err = float(np.mean(np.abs(np.array(cp['brow_vis']) - np.array(target_prof['brow_vis']))))
         brow_match = 1.0 - min(1.0, brow_err * 1.4)
-        dither_pen = max(0.0, float(cp['dither_noise']) - float(target_prof.get('dither_noise', 8.0)) - 1.2) / 16.0
+        dither_pen = max(0.0, float(cp['dither_noise']) - float(target_prof.get('dither_noise', 8.0)) - 1.0) / 10.0
         k_close = np.ones((11, 11), np.uint8)
         t_hm = cv2.morphologyEx(target_prof['hair_mask'].astype(np.uint8), cv2.MORPH_CLOSE, k_close)[75:445] > 0
         c_hm = cv2.morphologyEx(cp['hair_mask'].astype(np.uint8), cv2.MORPH_CLOSE, k_close)[75:445] > 0
@@ -350,25 +363,51 @@ def _hair_combo_score(target_prof, cand_rgb, emb_t):
         col_diff = float(np.linalg.norm(np.array(cp['hair_rgb'], np.float32) - np.array(target_prof['hair_rgb'], np.float32)))
         hair_col_match = 1.0 - min(1.0, col_diff / 85.0)
         eye_occ_pen = max(0.0, float(cp.get('eye_occ', 0.0)) - float(target_prof.get('eye_occ', 0.0)) - 0.025)
-        t_fo_mid = float(target_prof.get('forehead_occ', [0.5, 0.5, 0.5])[1])
-        c_fo_mid = float(cp.get('forehead_occ', [0.5, 0.5, 0.5])[1])
-        t_fd_mid = float(target_prof.get('forehead_density', [0.5, 0.5, 0.5])[1])
-        center_occ_pen = (0.22 * max(0.0, c_fo_mid - 0.25)) if (t_fo_mid < 0.25 and t_fd_mid < 0.08 and c_fo_mid > 0.32) else 0.0
+        t_fo = target_prof.get('forehead_occ', [0.5, 0.5, 0.5])
+        c_fo = cp.get('forehead_occ', [0.5, 0.5, 0.5])
+        t_fo_mid = float(t_fo[1])
+        c_fo_mid = float(c_fo[1])
+        center_occ_pen = 0.42 * max(0.0, abs(c_fo_mid - t_fo_mid) - 0.18)
+        cheek_clip_pen = 0.60 * max(0.0, float(cp.get('cheek_hair_occ', 0.0)) - float(target_prof.get('cheek_hair_occ', 0.0)) - 0.03)
+        t_cw = target_prof.get('cheek_wrap', [0.4, 0.4])
+        c_cw = cp.get('cheek_wrap', [0.4, 0.4])
+        t_fa = float(target_prof.get('fh_asym', 0.0))
+        c_fa = float(cp.get('fh_asym', 0.0))
+        asym_pen = (
+            0.30 * max(0.0, abs(c_fa - t_fa) - 0.09)
+            + 0.28 * max(0.0, abs((float(c_fo[0]) - float(c_fo[2])) - (float(t_fo[0]) - float(t_fo[2]))) - 0.14)
+            + 0.14 * max(0.0, abs((float(c_cw[0]) - float(c_cw[1])) - (float(t_cw[0]) - float(t_cw[1]))) - 0.14)
+        )
+        t_upper = float(target_prof.get('visible_upper_third', 0.80))
+        c_upper = float(cp.get('visible_upper_third', 0.80))
+        hairline_h_match = 1.0 - min(1.0, abs(c_upper - t_upper) / 0.35)
+        t_fhw = np.array(target_prof.get('fh_widths', [1.0, 0.9, 0.7]), dtype=np.float32)
+        c_fhw = np.array(cp.get('fh_widths', [1.0, 0.9, 0.7]), dtype=np.float32)
+        fh_width_match = 1.0 - min(1.0, float(np.mean(np.abs(c_fhw - t_fhw))) / 0.55)
+        t_bt = float(target_prof.get('brow_tail_vis', 0.75))
+        c_bt = float(cp.get('brow_tail_vis', 0.75))
+        btail_match = 1.0 - min(1.0, abs(c_bt - t_bt) / 0.45)
     except ValueError:
-        iou, fh_match, brow_match, hair_col_match, dither_pen, tie_dot_pen, low_pen, neck_gap_pen, eye_occ_pen, center_occ_pen = 0.0, 0.0, 0.0, 0.0, 0.1, 0.0, 0.2, 0.2, 0.05, 0.0
+        iou, fh_match, brow_match, hair_col_match, dither_pen, tie_dot_pen, low_pen, neck_gap_pen, eye_occ_pen, center_occ_pen, cheek_clip_pen, asym_pen = 0.0, 0.0, 0.0, 0.0, 0.1, 0.0, 0.2, 0.2, 0.05, 0.0, 0.0, 0.0
+        hairline_h_match, fh_width_match, btail_match = 0.0, 0.0, 0.0
     obj = (
-        0.28 * float(ds['ensemble'])
-        + 0.12 * eye_reg
-        + 0.17 * iou
-        + 0.18 * fh_match
-        + 0.15 * brow_match
-        + 0.10 * hair_col_match
+        0.22 * float(ds['ensemble'])
+        + 0.08 * eye_reg
+        + 0.12 * iou
+        + 0.08 * fh_match
+        + 0.06 * brow_match
+        + 0.06 * hair_col_match
+        + 0.16 * hairline_h_match
+        + 0.16 * fh_width_match
+        + 0.06 * btail_match
         - 0.14 * neck_gap_pen
-        - 0.12 * dither_pen
+        - 0.18 * dither_pen
         - tie_dot_pen
         - 0.06 * low_pen
         - 0.24 * eye_occ_pen
         - center_occ_pen
+        - cheek_clip_pen
+        - asym_pen
     )
     return obj, ds, iou, fh_match
 
@@ -434,7 +473,21 @@ def optimize_head_hair_live(
     request_fn('headscale', 'reset')
     init_obj, init_ds, init_iou, init_fh = eval_hair('init_stageA', best_ap, best_headscale)
     best_obj, best_ds = init_obj, dict(init_ds)
+    ens_floor = max(0.08, float(init_ds['ensemble']) - 0.065)
     changes = []
+
+    def _sync_best_from_history():
+        nonlocal best_obj, best_ds, best_ap
+        valid = [it for it in history if float(it['ens']) >= ens_floor]
+        if not valid:
+            valid = history
+        if not valid:
+            return
+        win = max(valid, key=lambda x: float(x['obj']))
+        if float(win['obj']) > best_obj + 1e-6:
+            best_obj = float(win['obj'])
+            best_ds = dict(ensemble=float(win['ens']), arcface=float(win['arc']))
+            best_ap = dict(win['ap'])
 
     # 1. Seed initial photo color + controlled natural smoothness before scanning hair parts
     seed_ap = dict(best_ap)
@@ -468,7 +521,7 @@ def optimize_head_hair_live(
             continue
         o, ds, _, _ = eval_hair(f'back_{hid}', cand, best_headscale)
         back_scores.append((o, int(hid)))
-        if o > best_obj + 0.0012 and ds['ensemble'] >= best_ds['ensemble'] - 0.035:
+        if o > best_obj + 0.0012 and ds['ensemble'] >= ens_floor:
             best_obj, best_ds, best_ap = o, ds, cand
             changes.append(f'back={hid}')
 
@@ -477,7 +530,8 @@ def optimize_head_hair_live(
     if best_ap['hairFrontId'] not in front_cands:
         front_cands.insert(0, best_ap['hairFrontId'])
     for hid in front_cands:
-        cand = dict(best_ap, hairFrontId=int(hid))
+        cand = {k: v for k, v in best_ap.items() if k not in ('hairFrontPos', 'hairFrontRot', 'hairFrontSpread')}
+        cand['hairFrontId'] = int(hid)
         combo = (int(cand['hairBackId']), int(cand['hairFrontId']), int(cand['hairSideId']))
         evaluated_combos.add(combo)
         if hid == best_ap['hairFrontId']:
@@ -485,7 +539,7 @@ def optimize_head_hair_live(
             continue
         o, ds, _, _ = eval_hair(f'front_{hid}', cand, best_headscale)
         front_scores.append((o, int(hid)))
-        if o > best_obj + 0.0012 and ds['ensemble'] >= best_ds['ensemble'] - 0.035:
+        if o > best_obj + 0.0012 and ds['ensemble'] >= ens_floor:
             best_obj, best_ds, best_ap = o, ds, cand
             changes.append(f'front={hid}')
 
@@ -498,11 +552,28 @@ def optimize_head_hair_live(
             if combo in evaluated_combos:
                 continue
             evaluated_combos.add(combo)
-            cand = dict(best_ap, hairBackId=int(bid), hairFrontId=int(fid))
+            cand = {k: v for k, v in best_ap.items() if k not in ('hairFrontPos', 'hairFrontRot', 'hairFrontSpread')}
+            cand.update(dict(hairBackId=int(bid), hairFrontId=int(fid)))
             o, ds, _, _ = eval_hair(f'pair_{bid}_{fid}', cand, best_headscale)
-            if o > best_obj + 0.0012 and ds['ensemble'] >= best_ds['ensemble'] - 0.035:
+            if o > best_obj + 0.0012 and ds['ensemble'] >= ens_floor:
                 best_obj, best_ds, best_ap = o, ds, cand
                 changes.append(f'pair={bid}+{fid}')
+
+    # Test Top-5 back hairs cleanly with F=0 (built-in hairline back hairs like B=63/11/5/27/64)
+    top5_back = [hid for _, hid in sorted(back_scores, reverse=True)[:5]]
+    for bid in top5_back:
+        combo = (int(bid), 0, int(best_ap['hairSideId']))
+        if combo in evaluated_combos:
+            continue
+        evaluated_combos.add(combo)
+        cand = {k: v for k, v in best_ap.items() if k not in ('hairFrontPos', 'hairFrontRot', 'hairFrontSpread')}
+        cand.update(dict(hairBackId=int(bid), hairFrontId=0))
+        o, ds, _, _ = eval_hair(f'pair_{bid}_0', cand, best_headscale)
+        if o > best_obj + 0.0012 and ds['ensemble'] >= ens_floor:
+            best_obj, best_ds, best_ap = o, ds, cand
+            changes.append(f'pair={bid}+0')
+
+    _sync_best_from_history()
 
     side_cands = [0] + [hid for _, hid, _ in ranked['side'] if hid != 0]
     if best_ap['hairSideId'] not in side_cands:
@@ -510,11 +581,14 @@ def optimize_head_hair_live(
     for hid in side_cands:
         if hid == best_ap['hairSideId']:
             continue
-        cand = dict(best_ap, hairSideId=int(hid))
+        cand = {k: v for k, v in best_ap.items() if k not in ('hairSidePos', 'hairSideRot')}
+        cand['hairSideId'] = int(hid)
         o, ds, _, _ = eval_hair(f'side_{hid}', cand, best_headscale)
-        if o > best_obj + 0.0010 and ds['ensemble'] >= best_ds['ensemble'] - 0.035:
+        if o > best_obj + 0.0010 and ds['ensemble'] >= ens_floor:
             best_obj, best_ds, best_ap = o, ds, cand
             changes.append(f'side={hid}')
+
+    _sync_best_from_history()
 
     # Save Top-9 distinct hair combos for UI Hair 9-Grid
     grid_dir = out_dir / 'hair_grid'
@@ -537,32 +611,84 @@ def optimize_head_hair_live(
             break
     (grid_dir / 'grid.json').write_text(json.dumps(top9, ensure_ascii=False, indent=2), encoding='utf8')
 
-    # 2. Fast headscale + bangs/side framing + hair sheen refinement (NO Reload!)
-    for sy in (0.98, 1.00, 1.02, 1.03):
-        for sx in (0.98, 1.00, 1.02, 1.03):
+    # 2. Target-driven headscale gate (freeze sy=1.0 when crown cropped & guard 3-thirds/5-eyes)
+    from . import visual_audit
+
+    def _hs_prop_err(cand_rgb):
+        try:
+            cp_h = extract_head_hair_profile(cand_rgb)
+        except ValueError:
+            return 9.9, None
+        if prof.get('crown_cropped', False):
+            pe_val = abs(float(cp_h['head_face_width_ratio']) - float(prof['head_face_width_ratio'])) / 0.15
+        else:
+            pe_val = (
+                abs(float(cp_h['cranium_ratio']) - float(prof['cranium_ratio'])) / 0.12
+                + abs(float(cp_h['head_face_width_ratio']) - float(prof['head_face_width_ratio'])) / 0.15
+                + abs(float(cp_h['visible_upper_third']) - float(prof['visible_upper_third'])) / 0.25
+            )
+        return pe_val, cp_h.get('visual_profile')
+
+    best_hs_it = next(
+        (it for it in reversed(history)
+         if (it['hairBackId'], it['hairFrontId'], it['hairSideId']) == (best_ap['hairBackId'], best_ap['hairFrontId'], best_ap['hairSideId'])),
+        history[-1] if history else None,
+    )
+    base_hs_rgb = image(best_hs_it['path']) if best_hs_it else target_rgb
+    best_hs_prop_err, base_hs_vp = _hs_prop_err(base_hs_rgb)
+    t_vp_ref = prof.get('visual_profile')
+    base_guard = (
+        visual_audit.compare_visual_profiles(t_vp_ref, base_hs_vp)['scores']['proportion_guard_score']
+        if (t_vp_ref and base_hs_vp) else 0.9
+    )
+    sy_cands = (1.00,) if prof.get('crown_cropped', False) else (0.98, 1.00, 1.02)
+    for sy in sy_cands:
+        for sx in (0.98, 1.00, 1.02):
             hs = [sx, sy, 1.0]
             if hs == best_headscale:
                 continue
             o, ds, _, _ = eval_hair(f'hs_{int(sx*100)}_{int(sy*100)}', best_ap, hs)
-            if o > best_obj + 0.0008 and ds['ensemble'] >= best_ds['ensemble'] - 0.0015:
-                best_obj, best_ds, best_headscale = o, ds, hs
+            pe, c_hs_vp = _hs_prop_err(image(history[-1]['path']))
+            if t_vp_ref and c_hs_vp:
+                c_cmp = visual_audit.compare_visual_profiles(t_vp_ref, c_hs_vp)
+                if (not c_cmp['proportion_guard_ok']) or (c_cmp['scores']['proportion_guard_score'] < base_guard - 0.015):
+                    continue
+            thr_pe = 0.005 if prof.get('crown_cropped', False) else 0.020
+            if pe < best_hs_prop_err - thr_pe and o > best_obj + 0.0005 and ds['ensemble'] >= best_ds['ensemble'] - 0.004:
+                best_obj, best_ds, best_headscale, best_hs_prop_err = o, ds, hs, pe
                 changes.append(f'headscale={sx:.2f},{sy:.2f}')
 
-    for fy in (-0.025, -0.012, 0.0, 0.012, 0.025):
-        for fz in (-0.015, 0.0, 0.015):
-            cand = dict(best_ap, hairFrontPos=[0.0, fy, fz])
-            o, ds, _, _ = eval_hair(f'fpos_{int(fy*1000)}_{int(fz*1000)}', cand, best_headscale)
-            if o > best_obj + 0.0008 and ds['ensemble'] >= best_ds['ensemble'] - 0.0015:
+    # 3. Normalized [0..1] multi-bundle uniform hairFrontPos refinement (without hairFrontRot cheek twist)
+    cur_read = appearance.set_appear({k: v for k, v in best_ap.items() if k not in ('hairFrontPos', 'hairFrontRot', 'hairFrontSpread')})
+    if best_ap.get('hairFrontId', 0) != 0 and int(round(cur_read.get('hairFrontBundles', 0))) >= 1:
+        def_fp = list(cur_read.get('hairFrontPos', [0.5, 0.5, 0.5]))
+        for dy in (-0.08, 0.0, 0.08):
+            for dz in (-0.06, 0.0, 0.06):
+                fp = [def_fp[0], float(np.clip(def_fp[1] + dy, 0.0, 1.0)), float(np.clip(def_fp[2] + dz, 0.0, 1.0))]
+                cand = dict(best_ap, hairFrontPos=fp)
+                o, ds, _, _ = eval_hair(f'fpos_{int((fp[1])*100)}_{int((fp[2])*100)}', cand, best_headscale)
+                if o > best_obj + 0.0008 and ds['ensemble'] >= best_ds['ensemble'] - 0.003:
+                    best_obj, best_ds, best_ap = o, ds, cand
+                    changes.append(f'frontPos={fp[1]:.2f},{fp[2]:.2f}')
+        cur_fp = list(best_ap.get('hairFrontPos', def_fp))
+        for dx in (-0.10, 0.0, 0.10):
+            fp = [float(np.clip(def_fp[0] + dx, 0.0, 1.0)), cur_fp[1], cur_fp[2]]
+            cand = dict(best_ap, hairFrontPos=fp)
+            o, ds, _, _ = eval_hair(f'fpx_{int(fp[0]*100)}', cand, best_headscale)
+            if o > best_obj + 0.0008 and ds['ensemble'] >= best_ds['ensemble'] - 0.003:
                 best_obj, best_ds, best_ap = o, ds, cand
-                changes.append(f'frontPos={fy:.3f},{fz:.3f}')
+                changes.append(f'frontPosX={fp[0]:.2f}')
 
-    for sx_p in (-0.022, -0.010, 0.0, 0.010, 0.022):
-        for sz_p in (-0.012, 0.0, 0.012):
-            cand = dict(best_ap, hairSidePos=[sx_p, 0.0, sz_p])
-            o, ds, _, _ = eval_hair(f'spos_{int(sx_p*1000)}_{int(sz_p*1000)}', cand, best_headscale)
-            if o > best_obj + 0.0008 and ds['ensemble'] >= best_ds['ensemble'] - 0.0015:
-                best_obj, best_ds, best_ap = o, ds, cand
-                changes.append(f'sidePos={sx_p:.3f},{sz_p:.3f}')
+    if best_ap.get('hairSideId', 0) != 0 and 'hairSidePos' in cur_read:
+        def_sp = list(cur_read.get('hairSidePos', [0.5, 0.5, 0.5]))
+        for dx_s in (-0.25, 0.0, 0.25):
+            for dz_s in (-0.15, 0.0, 0.15):
+                sp_v = [float(np.clip(def_sp[0] + dx_s, 0.0, 1.0)), def_sp[1], float(np.clip(def_sp[2] + dz_s, 0.0, 1.0))]
+                cand = dict(best_ap, hairSidePos=sp_v)
+                o, ds, _, _ = eval_hair(f'spos_{int(sp_v[0]*100)}_{int(sp_v[2]*100)}', cand, best_headscale)
+                if o > best_obj + 0.0008 and ds['ensemble'] >= best_ds['ensemble'] - 0.003:
+                    best_obj, best_ds, best_ap = o, ds, cand
+                    changes.append(f'sidePos={sp_v[0]:.2f},{sp_v[2]:.2f}')
 
     for sm in (0.16, 0.24, 0.32, 0.40):
         for mt in (0.01, 0.05):
