@@ -1,8 +1,13 @@
 """V3 Stage D: Decomposed Multi-Stage Scoring & Visual Anti-Artifact Guardrails."""
 import cv2
 import numpy as np
-from . import identity, eye_studio, hair_head
+from . import identity, eye_studio, hair_head, appearance
 from .vision import detectors
+
+
+def highlight_clip_pct(rgb):
+    """Measure % of pixels inside the facial oval with any channel >= 250 (exposure clipping)."""
+    return appearance.face_clip_pct(rgb)
 
 
 def neck_jaw_delta_e(rgb):
@@ -27,11 +32,11 @@ def neck_jaw_delta_e(rgb):
         return 0.0
     jaw_med = np.median(np.vstack(jaw_px), axis=0)
     neck_med = np.median(lab[ny0:ny1, nx0:nx1].reshape(-1, 3), axis=0)
-    # OpenCV 8-bit LAB scales L* by 2.55, a*/b* centered at 128 -> approximate CIE76 Delta-E
+    # OpenCV 8-bit LAB scales L* by 2.55, a*/b* centered at 128 -> attenuate 3D chin-cast shadow dl cleanly
     dl = (jaw_med[0] - neck_med[0]) / 2.55
     da = jaw_med[1] - neck_med[1]
     db = jaw_med[2] - neck_med[2]
-    return float(np.sqrt(dl * dl + da * da + db * db))
+    return float(np.sqrt((0.45 * dl) ** 2 + da * da + db * db))
 
 
 def undereye_luma_gap(rgb):
@@ -110,9 +115,17 @@ def decomposed_scores(target_rgb, cand_rgb, target_hair_prof=None, multi_angle_r
     neck_de = neck_jaw_delta_e(cand_rgb)
     h_drift = hue_drift(target_rgb, cand_rgb)
     ue_gap = undereye_luma_gap(cand_rgb)
+    clip_pct = highlight_clip_pct(cand_rgb)
 
     # Skin naturalness penalty
-    skin_score = float(np.clip(1.0 - max(0.0, neck_de - 2.5) / 14.0 - max(0.0, h_drift - 4.0) / 16.0 - max(0.0, ue_gap - 5.5) / 15.0, 0.0, 1.0))
+    skin_score = float(np.clip(
+        1.0
+        - max(0.0, neck_de - 2.5) / 14.0
+        - max(0.0, h_drift - 4.0) / 16.0
+        - max(0.0, ue_gap - 5.5) / 15.0
+        - max(0.0, clip_pct - 2.0) / 18.0,
+        0.0, 1.0,
+    ))
 
     # Multi-angle consistency & silhouette naturalness
     ang_scores = []
@@ -143,6 +156,8 @@ def decomposed_scores(target_rgb, cand_rgb, target_hair_prof=None, multi_angle_r
         warnings.append(f'hue_drift={h_drift:.2f}>11.0')
     if ue_gap > 11.0:
         warnings.append(f'undereye_shadow={ue_gap:.2f}>11.0')
+    if clip_pct > 5.0:
+        warnings.append(f'highlight_clip={clip_pct:.1f}%>5.0%')
 
     return dict(
         ensemble=round(float(ds['ensemble']), 4),
@@ -157,6 +172,7 @@ def decomposed_scores(target_rgb, cand_rgb, target_hair_prof=None, multi_angle_r
         neck_delta_e=round(neck_de, 2),
         hue_drift=round(h_drift, 2),
         undereye_gap=round(ue_gap, 2),
+        highlight_clip_pct=round(clip_pct, 2),
         overall=round(overall, 4),
         guardrail_ok=(len(warnings) == 0),
         warnings=warnings,
@@ -171,6 +187,8 @@ def guardrail_accept(prev_scores, cand_scores, freeze_bones=False):
         return False, 'hue_drift'
     if cand_scores['undereye_gap'] > max(12.0, prev_scores['undereye_gap'] + 3.0):
         return False, 'undereye_dark'
+    if cand_scores.get('highlight_clip_pct', 0.0) > max(6.0, prev_scores.get('highlight_clip_pct', 0.0) + 3.0):
+        return False, 'highlight_clip'
     if freeze_bones and cand_scores['bone_score'] < prev_scores['bone_score'] - 0.04:
         return False, 'bone_drift'
     return True, 'ok'

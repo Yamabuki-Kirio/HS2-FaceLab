@@ -18,7 +18,7 @@ def default_v3_state():
     return dict(
         version=3,
         toggles=dict(bones_locked=True, eyes=True, hair=True, brows=True, overlay=True),
-        weights=dict(skin=0.58, eye=0.80, lip=0.62, shadow_lift=0.64),
+        weights=dict(skin=0.80, eye=0.88, lip=0.80, shadow_lift=0.14, brow=0.82),
         checkpoints=[],
         user_picks=[],
         angles={},
@@ -179,6 +179,11 @@ def run_eyes_stage(proj, freeze_bones=True):
         ab_use = _ensure_abmx_init(ab30)
         ap_use = ap if ap else appearance.read_appear()
         _sync_appear_session(proj, parent, x, z, ab_use, ap_use, eye_u=None, brow_u=brow_u, hs=hs, ov=None)
+        ap_use, _exp_diag = appearance.calibrate_skin_exposure(
+            target_rgb,
+            ap_use,
+            lambda tag: maker.render(f'v3p_exp_{uid()}', x, 0.16),
+        )
         proj.report('V3 眼神专调 · 正在匹配虹膜质感与视线')
         best_s, best_ab, best_ap, eye_u_p, _, info = eye_studio.optimize_eyes_live(
             target_rgb,
@@ -363,15 +368,16 @@ def run_overlay_stage(proj, weights=None):
     seed = uuid.uuid4().int >> 96
 
     sk, ey, lp, sh = float(w['skin']), float(w['eye']), float(w['lip']), float(w['shadow_lift'])
+    br = float(w.get('brow', 0.75))
     presets = [
-        ('当前配置', sk, ey, lp, sh),
-        ('轻透自然', max(0.35, sk - 0.14), max(0.55, ey - 0.10), max(0.42, lp - 0.10), min(0.85, sh + 0.08)),
-        ('高保真平衡', min(0.74, sk + 0.06), min(0.86, ey + 0.06), min(0.72, lp + 0.06), sh),
-        ('眼唇强化', max(0.42, sk - 0.06), min(0.88, ey + 0.10), min(0.75, lp + 0.10), sh),
-        ('浅阴影减龄', sk, ey, lp, min(0.90, sh + 0.18)),
-        ('低肤色融合', max(0.32, sk - 0.20), ey, lp, sh),
-        ('全脸高融合', min(0.76, sk + 0.10), min(0.88, ey + 0.08), min(0.74, lp + 0.08), max(0.40, sh - 0.08)),
-        ('柔和雾面唇', sk, ey, max(0.35, lp - 0.18), sh),
+        ('当前配置', sk, ey, lp, sh, br),
+        ('轻透自然', max(0.45, sk - 0.14), max(0.72, ey - 0.08), max(0.54, lp - 0.10), min(0.65, sh + 0.08), br),
+        ('高保真平衡', min(0.84, sk + 0.06), min(0.92, ey + 0.04), min(0.82, lp + 0.04), sh, min(0.85, br + 0.05)),
+        ('眼唇强化', max(0.55, sk - 0.06), min(0.94, ey + 0.06), min(0.85, lp + 0.08), sh, br),
+        ('浅阴影减龄', sk, ey, lp, min(0.75, sh + 0.16), br),
+        ('纯粹眉眼解耦', sk, ey, lp, sh, 0.0),
+        ('全脸高融合', min(0.86, sk + 0.10), min(0.94, ey + 0.05), min(0.84, lp + 0.06), max(0.28, sh - 0.08), 0.82),
+        ('柔和雾面唇', sk, ey, max(0.48, lp - 0.16), sh, br),
     ]
 
     with maker.session(proj.iris_template(proj.iris(parent))):
@@ -380,7 +386,8 @@ def run_overlay_stage(proj, weights=None):
         hair_keys = {'hairBackId', 'hairFrontId', 'hairSideId', 'hairColor', 'hairSmoothness', 'hairMetallic', 'hairSpecular',
                      'hairFrontPos', 'hairFrontRot', 'hairSidePos', 'hairSideRot'}
         ap_open = {**ap_use, 'hairFrontId': 0, 'hairSideId': 0}
-        _sync_appear_session(proj, parent, x, z, ab_use, ap_open, eye_u=eye_u, brow_u=brow_u, hs=hs, ov=None)
+        # Always bake FaceUv at headscale=reset so st.lossyScale never double-scales UV coordinates
+        _sync_appear_session(proj, parent, x, z, ab_use, ap_open, eye_u=eye_u, brow_u=brow_u, hs=None, ov=None)
         open_shot = maker.render('v3p_ov_base_' + uid(), x, 0.25)
         open_rgb = image(open_shot)
         request('faceuv', open_shot.stem, 0, 0.5, 0, 19, 9)
@@ -392,7 +399,7 @@ def run_overlay_stage(proj, weights=None):
             return maker.render('v3p_uv_' + uid(), x, 0.16)
 
         ov_recs = []
-        for idx_p, (lbl, s_o, e_o, l_o, sh_l) in enumerate(presets):
+        for idx_p, (lbl, s_o, e_o, l_o, sh_l, b_o) in enumerate(presets):
             proj.check()
             proj.report(f'V3 分区贴图 · 正在烘培 {idx_p + 1} / {len(presets)} ({lbl})')
             face_overlay.set_overlay(None, mode='over')
@@ -401,9 +408,12 @@ def run_overlay_stage(proj, weights=None):
             face_overlay.build_regional_face_overlay(
                 target_rgb, open_rgb, fuv_path, ov_path, _render_uv,
                 skin_opacity=s_o, eye_opacity=e_o, lip_opacity=l_o, shadow_lift=sh_l,
-                exclude_brows=True, de_bang=True, iters=3, lut=lut,
+                exclude_brows=(b_o <= 0.15), brow_opacity=b_o, de_bang=True, iters=5, lut=lut,
             )
-            ov_recs.append((lbl, dict(mode='over', file=ov_name, hash=digest(ov_path), skin=s_o, eye=e_o, lip=l_o, shadow_lift=sh_l)))
+            ov_recs.append((lbl, dict(mode='over', file=ov_name, hash=digest(ov_path), skin=s_o, eye=e_o, lip=l_o, shadow_lift=sh_l, brow=b_o)))
+
+        if hs and hs != [1.0, 1.0, 1.0]:
+            request('headscale', f'{hs[0]:.4f},{hs[1]:.4f},{hs[2]:.4f}')
 
         # Render all 9 candidates cleanly with full hair & natural lipGloss
         eu_rec = _copy_asset(eye_u, proj.folder, 'eye_u') if eye_u else None

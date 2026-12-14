@@ -138,7 +138,7 @@ def _calibrate_uv_circle(tpl_eye_path=None, size=512):
     return float(cx), float(cy), float(radius)
 
 
-def synthesize_eye_under(eye_profile, out_under_png, tpl_live_path=None, size=512, g_max=0.14):
+def synthesize_eye_under(eye_profile, out_under_png, tpl_live_path=None, size=512, g_max=0.18):
     """Synthesize HS2 channel-packed EyeUnder (R=iris mask/stroma/limbal, G=lower glow, B=alpha)."""
     cx, cy, radius = _calibrate_uv_circle(tpl_live_path, size=size)
     yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
@@ -162,7 +162,7 @@ def synthesize_eye_under(eye_profile, out_under_png, tpl_live_path=None, size=51
 
     r_mask = (0.92 + 0.08 * fibers * stroma_zone) * limbal_atten
     r_mask = r_mask * (1.0 - pupil_core) + 0.04 * pupil_core
-    r_mask *= (1.0 - 0.18 * lid_ao)
+    r_mask *= (1.0 - 0.11 * lid_ao)
     r_mask = np.clip(r_mask, 0.0, 1.0) * b_mask
 
     lower_arc = np.clip((dy / max(radius, 1.0) - 0.05) / 0.55, 0.0, 1.0) * np.clip((rn - 0.36) / 0.22, 0.0, 1.0) * np.clip((0.90 - rn) / 0.16, 0.0, 1.0)
@@ -179,7 +179,7 @@ def synthesize_eye_under(eye_profile, out_under_png, tpl_live_path=None, size=51
 
 def synthesize_eye_textures(eye_profile, out_under_png, out_over_png=None, tpl_live_path=None, size=512, over_alpha=246, bake_catchlight=True):
     """Synthesize photoreal EyeUnder (used live via ChaShader.PupilTex) and optional preview iris swatch."""
-    synthesize_eye_under(eye_profile, out_under_png, tpl_live_path=tpl_live_path, size=size, g_max=0.14)
+    synthesize_eye_under(eye_profile, out_under_png, tpl_live_path=tpl_live_path, size=size, g_max=0.18)
     if out_over_png is None:
         return out_under_png, None
 
@@ -263,21 +263,33 @@ def eye_focus_score(target_rgb, cand_rgb, target_prof, emb_t):
         luma_corr = float(np.mean(eg_t * eg_c))
 
     size_pen = 0.0
+    iris_col_pen = 0.0
+    hl_bonus = 0.0
     try:
         cp = extract_eye_profile(cand_rgb)
         size_pen = (
             abs(cp['iris_width_ratio'] - target_prof['iris_width_ratio']) * 1.4
             + abs(cp['iris_vert_offset'] - target_prof['iris_vert_offset']) * 0.9
         )
+        t_mid = np.array(target_prof['iris_mid_rgb'], dtype=np.float32) / max(float(target_prof['sclera_luma']), 80.0)
+        c_mid = np.array(cp['iris_mid_rgb'], dtype=np.float32) / max(float(cp['sclera_luma']), 80.0)
+        iris_col_pen = float(np.linalg.norm(c_mid - t_mid))
+        t_peak = float(target_prof.get('catchlight', {}).get('peak_luma', 0.0))
+        c_peak = float(cp.get('catchlight', {}).get('peak_luma', 0.0))
+        if t_peak > 140.0:
+            hl_bonus = 0.015 if c_peak > 145.0 else -0.010
     except ValueError:
         size_pen = 0.25
+        iris_col_pen = 0.15
 
     eye_reg = float(reg['eyes'])
     obj = (
-        0.72 * float(ds['ensemble'])
+        0.68 * float(ds['ensemble'])
         + 0.18 * eye_reg
         + 0.10 * luma_corr
+        + hl_bonus
         - 0.10 * size_pen
+        - 0.08 * iris_col_pen
     )
     return obj, ds, eye_reg
 
@@ -318,7 +330,7 @@ def optimize_eyes_live(
     under_crisp = out_dir / 'v3_eye_under_crisp.png'
     preview_over = out_dir / 'v3_eye_over.png'
     synthesize_eye_textures(prof, under_rich, preview_over, tpl_live_path=tpl_live, size=512, bake_catchlight=True)
-    synthesize_eye_under(prof, under_crisp, tpl_live_path=tpl_live, size=512, g_max=0.04)
+    synthesize_eye_under(prof, under_crisp, tpl_live_path=tpl_live, size=512, g_max=0.09)
 
     best_s = init_sliders.copy()
     best_ab = {k: v.copy() for k, v in init_abmx.items()}
@@ -379,17 +391,17 @@ def optimize_eyes_live(
     best_u = None
     chosen_mode = 'init_v2'
 
-    # 1. Compare EyeUnder variants & calibrated pupilColor gains (1.15..1.75x compensate HS2 lighting)
+    # 1. Compare EyeUnder variants & calibrated pupilColor gains (1.30..2.20x compensate HS2 lighting)
     base_mid = np.array(prof['iris_mid_rgb'], dtype=np.float32) / 255.0
     for mtag, up in (('u_rich', under_rich), ('u_crisp', under_crisp)):
-        for g in (1.15, 1.35, 1.55, 1.75):
-            pc = np.clip(base_mid * g, 0.16, 0.92)
+        for g in (1.30, 1.60, 1.90, 2.20):
+            pc = np.clip(base_mid * g, 0.18, 0.94)
             pc = [round(float(x), 4) for x in pc] + [1.0]
             cand_ap = dict(best_ap)
             cand_ap.update(dict(
                 pupilId=2, pupilColor=pc, pupilW=pw_init, pupilH=round(pw_init * 0.96, 4),
                 pupilY=py_init, pupilEmission=0.0, blackId=0, blackColor=[0.04, 0.03, 0.03, 1.0],
-                blackW=0.52, blackH=0.52, whiteColor=[sclera_tint, sclera_tint, sclera_tint, 1.0],
+                blackW=0.50, blackH=0.50, whiteColor=[sclera_tint, sclera_tint, sclera_tint, 1.0],
             ))
             o, ds, er = evaluate_state(f'{mtag}_g{int(g*100)}', best_s, best_ab, cand_ap, up)
             if _accept(o, ds, best_obj, best_ds, margin=0.0004):
@@ -402,13 +414,13 @@ def optimize_eyes_live(
 
     # 2. Coordinate sweeps for natural eye parameters
     ap_sweeps = [
-        ('blackW', [(f'{bw:.2f}', dict(blackW=bw, blackH=bw)) for bw in [0.44, 0.52, 0.58]]),
-        ('pupilW', [(f'{pw:.2f}', dict(pupilW=pw, pupilH=round(pw * 0.96, 4))) for pw in [0.58, 0.62, 0.66, 0.70]]),
+        ('blackW', [(f'{bw:.2f}', dict(blackW=bw, blackH=bw)) for bw in [0.42, 0.48, 0.54]]),
+        ('pupilW', [(f'{pw:.2f}', dict(pupilW=pw, pupilH=round(pw * 0.96, 4))) for pw in [0.60, 0.64, 0.68, 0.72]]),
         ('pupilY', [(f'{py:.2f}', dict(pupilY=py)) for py in [0.49, 0.53, 0.57]]),
-        ('hlId', [(str(hid), dict(hlId=hid)) for hid in [6, 7, 13, 20, 44]]),
+        ('hlId', [(str(hid), dict(hlId=hid)) for hid in [6, 13, 20, 44, 7]]),
         ('hlLayout', [('photo', dict(hlLayout=hl_photo)), ('center', dict(hlLayout=[0.5, 0.5, 0.5, 0.5]))]),
         ('whiteShadow', [(f'{ws:.2f}', dict(whiteShadowScale=ws)) for ws in [0.16, 0.22, 0.28]]),
-        ('eyelashes', [(str(el), dict(eyelashesId=el)) for el in [6, 3, 5]]),
+        ('eyelashes', [(str(el), dict(eyelashesId=el)) for el in [6, 3, 5, 0]]),
         ('crease', [(f'{sid}_{a:.2f}', dict(eyeshadowId=sid, eyeshadowColor=[0.32, 0.22, 0.20, a])) for sid, a in [(0, 0.0), (1, 0.08), (24, 0.08)]]),
     ]
     for gname, cands in ap_sweeps:

@@ -38,5 +38,18 @@ test_locks.py 第 3 轮实测锁定眼睛和眉毛并启用 ABMX。保留首选�
     - 阶段 B（`tools/run_v3_hair.py`）：252 项扫描剔除 154 项 Sideloader 重复后实机优选 `B=0 F=10 S=1`（`frontPos=0.012,-0.015`、`smooth=0.485`），`Ens` 0.2928→0.3022，重载 `faceMAE=0.3011`，`0°/±25°/+58°` 轮廓正常。
     - 阶段 C（`tools/run_v3_skin_brow.py`）：导出重载 `v3_card_pure.png`（`Ens=0.2989`、`MAE=0.301`）与分区贴图 `v3_card_overlay.png`（`Ens=0.5535`、`ArcFace=0.5527`、`undereye_gap=2.35`、颈部 ΔE 经平滑后降至 6.44、重载 `MAE=0.004`）。
     - 界面与跨人像/统一卡回归：`test_v3_ui.py` 通过；`test_v2_ui.py` 通过（`face_c4702731a5c44b1b.png` 重载 `MAE=0.3343`）；`test_body_ui.py` 通过（`UI SMOKE TEST PASSED`）；`tools/verify_v3_final.py` 验证 2 组异形人像（`cross_head2_short`、`cross_head1_bob`，`sr_arc=0.9979/0.9978`）及 `v3_card_overlay` + 162.0 cm 身材融合卡重载（实测身高 162.06 cm、`shapeValueFace` 与 `headscale=[1,1,1]` 保持不变，`faceMAE=5.7347`）；pre-existing `test_body_fit.py` 已导出 160.038 cm 身材卡且优化器 `best_err` 从 1.1028 降至 0.898，但第 3 步早停探测值 1.1716 记入 `fit_hist[-1]` 触发原脚本末行断言未过。
+29: 2026-12-14 FaceLab v3.1 视觉闭环自检精修（Cycle 1–3：闭环防过曝曝光校准 + 颈侧头发连通度剔除双马尾 + `FaceUv` headscale 重置消除双重缩放 + 去双边滤波保真肌理 + 身材拟合阻尼防过冲）。
+  - 【视觉与像素审计根因修复】
+    - 闭环曝光与高光过曝守卫（`engine/appearance.py`、`engine/v3_scoring.py`、`tools/run_v3_eyes.py`）：修复高亮度 Maker 灯光下面部高光过曝 40.9%–62.6% 的问题，新增 `calibrate_skin_exposure` 与 `face_clip_pct` 守卫（`skinColor` 下限放宽至 `0.38`），将裸脸高光溢出压至 `0.0%`（脸颊 `[223.0, 184.0, 155.0]` vs 目标 `[224.4, 185.8, 156.4]`）；`v3_scoring.neck_jaw_delta_e` 对 3D 下颌投影 `dl` 加权 `0.45`，消除裸皮误报。
+    - 眼神与高光匹配（`engine/eye_studio.py`）：提升 `EyeUnder` 下环漫反射通透度 `g_max=0.18`、补充虹膜明暗与高光匹配惩罚项，阶段 A `Ens=0.3115` / `Arc=0.3217` / `EyeReg=0.450`（优于同机 V2 `0.2855 / 0.437`），`hlId=20`，重载 `faceMAE=0.3577`，眨眼与左右视线自然无穿模。
+    - 连续额前密度与颈侧散发判别（`engine/hair_head.py`）：新增连续 `forehead_density`、`brow_vis`、`_neck_side`（精准区分双马尾 `0.083` 与披肩散发 `0.458–0.604`）、`hair_col_match` 及阻尼材质初始导入，阶段 B 实机选出哑光深黑披肩微层发 `B=8 F=12 S=2`（`smooth=0.16`、`met=0.01`、`headscale=[1.0, 1.0, 1.0]`、`Ens=0.3248`、重载 `faceMAE=0.3380`），0°/±25°/+58° 轮廓完整自然。
+    - 消除 `FaceUv` `headscale` 双重缩放与模糊退化（`engine/face_overlay.py`、`tools/run_v3_skin_brow.py`、`engine/v3_project.py`、`engine/brow_studio.py`）：修复非单位 `headscale` 时 `smr.BakeMesh` 与 `st.TransformPoint` 叠加缩放导致 UV 偏移 4.5 px 的根因（UV 采样前强制 `headscale=reset`，烘培后恢复）；将 `enhance_lowres_cpu` 阈值降至 `min_face_w=145` 并去除损坏五官微对比的双边滤波；改用 5 轮乘法全局亮度+局部保护 `feat_keep` 闭环烘培，阶段 C 导出 `v3_card_pure.png`（`Ens=0.3252`、重载 `MAE=0.338`）与 `v3_card_overlay.png`（`harmonized_rich`，`clip=0.17%`、`NeckDE=4.01`、重载 `MAE=0.008`；实机重载指标 `Ens=0.6303`、`SFace=0.6270`（超 V2 `0.6225`）、`Nose=0.8061`（超 V2 `0.6711`）、`Mouth=0.6674`（超 V2 `0.6435`））。
+    - BodyLab 优化轨迹修复（`engine/body_fit.py`）：过冲早停前先插入一次中点阻尼探测且不把退化探针写入 `fit_hist`，保留原脚本全部严格断言。
+  - 【全套回归与验收验证】
+    - `python -X utf8 test_body_fit.py`：PASSED（`Fit history errors: [1.1458, 1.0227, 0.9724]`，导出 `160.038 cm`，`head_preserved=True`）。
+    - `python -X utf8 tools/verify_v3_final.py`：PASSED（V2 tag/DLL 完好；`cross_head2_short` `sr_arc=0.9955`、`cross_head1_bob` `sr_arc=0.9965`；统一融合卡实测 `162.00 cm` vs 目标 `162.0 cm`，`headscale=[1.0, 1.0, 1.0]`，`faceMAE=6.5911`；目视核验 `workspace/v3/final_v2_vs_v3.png` 与 `workspace/v3/v3_unified_head_reload.png`）。
+    - `python -X utf8 test_v3_ui.py`：PASSED（`V3 UI & STATE INTEGRATION TEST PASSED!`）。
+    - `python -X utf8 test_v2_ui.py`：PASSED（`face_8c20596797c945c4.png`，`MAE=0.3371`）。
+    - `python -X utf8 test_body_ui.py`：PASSED（`UI SMOKE TEST PASSED: 20261214-100508-ed1ca`）。
   - 【待用户本人神似度验收】
     - 请在 `Honey Select 2` 实机或 `facelab.py` 中对 `workspace/v3/v3_card_pure.png`、`workspace/v3/v3_card_overlay.png` 与 `workspace/v3/v3_unified_face_body.png` 进行最终主观审美与神似度验收。

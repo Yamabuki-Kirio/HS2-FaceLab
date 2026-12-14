@@ -151,10 +151,10 @@ def calibrate_appearance(target_rgb, render_fn, apply_hair=None):
     brow_ratio = tcol['brow'] / np.maximum(tcol['cheek'], 20.0)
 
     cur = read_appear()
-    # True warm East Asian ivory-golden skin (remove tight chalk-white clamp)
-    cheek_warm = np.clip(goal_cheek / 255.0, 0.55, 1.0)
+    # True warm East Asian ivory-golden skin (allow scaling down to 0.38 under bright Maker lights)
+    cheek_warm = np.clip(goal_cheek / 255.0, 0.38, 1.0)
     cw_mean = float(cheek_warm.mean())
-    cheek_warm = np.clip(cheek_warm, max(0.55, cw_mean - 0.16), min(1.0, cw_mean + 0.16))
+    cheek_warm = np.clip(cheek_warm, max(0.38, cw_mean - 0.18), min(1.0, cw_mean + 0.18))
 
     iris_norm = np.clip(tcol['iris'] / 255.0, 0.04, 0.65)
     pupil_init = np.clip(iris_norm * 0.90 + np.array([0.04, 0.02, 0.01]), 0.14, 0.32)
@@ -215,12 +215,12 @@ def calibrate_appearance(target_rgb, render_fn, apply_hair=None):
             break
 
         upd = {}
-        # 1. Skin color feedback (wide natural warm spread so golden-ivory skin never washes pale)
+        # 1. Skin color feedback (wide natural warm spread so golden-ivory skin never washes pale or clips)
         sc = np.array(cur['skinColor'][:3], dtype=np.float32)
-        gain_skin = np.clip(goal_cheek / np.maximum(rcol['cheek'], 20.0), 0.78, 1.25)
-        sc_new = np.clip(sc * (0.62 * gain_skin + 0.38), 0.55, 1.0)
+        gain_skin = np.clip(goal_cheek / np.maximum(rcol['cheek'], 20.0), 0.72, 1.25)
+        sc_new = np.clip(sc * (0.62 * gain_skin + 0.38), 0.38, 1.0)
         sc_mean = float(sc_new.mean())
-        sc_new = np.clip(sc_new, max(0.55, sc_mean - 0.16), min(1.0, sc_mean + 0.16))
+        sc_new = np.clip(sc_new, max(0.38, sc_mean - 0.18), min(1.0, sc_mean + 0.18))
         upd['skinColor'] = [float(sc_new[0]), float(sc_new[1]), float(sc_new[2]), 1.0]
 
         # 2. Lip color feedback relative to rendered cheek
@@ -246,6 +246,105 @@ def calibrate_appearance(target_rgb, render_fn, apply_hair=None):
 
         cur = set_appear(upd)
     return cur, tcol
+
+
+_HAIR_RELOAD_KEYS = {
+    'hairBackId', 'hairFrontId', 'hairSideId', 'hairColor',
+    'hairSmoothness', 'hairMetallic', 'hairSpecular',
+    'hairFrontPos', 'hairFrontRot', 'hairSidePos', 'hairSideRot',
+}
+
+
+def face_clip_pct(rgb):
+    """Measure % of pixels inside the facial skin oval with any RGB channel >= 250."""
+    h, w = rgb.shape[:2]
+    res = detectors()[1].process(rgb).multi_face_landmarks or []
+    if res:
+        pts = np.array([(lm.x * w, lm.y * h) for lm in res[0].landmark], dtype=np.int32)
+        oval = pts[[
+            10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152,
+            148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109,
+        ]]
+        mask = np.zeros((h, w), dtype=np.uint8)
+        cv2.fillPoly(mask, [oval], 1)
+        roi = rgb[mask > 0]
+    else:
+        roi = rgb[int(h * 0.34):int(h * 0.70), int(w * 0.34):int(w * 0.66)].reshape(-1, 3)
+    if len(roi) == 0:
+        return 0.0
+    return float((roi >= 250).any(axis=1).mean() * 100.0)
+
+
+def calibrate_skin_exposure(target_rgb, cur_ap, render_fn, target_max_luma=194.0, max_iters=3):
+    """Closed-loop exposure & highlight-clipping guard so bare HS2 skin sits in rich non-clipped [208..232] range."""
+    tcol = sample_photo_colors(target_rgb)
+    t_cheek_luma = float(tcol['cheek'] @ np.array([0.299, 0.587, 0.114], dtype=np.float32))
+    goal_cheek = tcol['cheek'] * min(1.0, float(target_max_luma) / max(t_cheek_luma, 1.0))
+    peak_c = float(goal_cheek.max())
+    if peak_c > 228.0:
+        goal_cheek = goal_cheek * (228.0 / peak_c)
+    lip_ratio = tcol['lip'] / np.maximum(tcol['cheek'], 20.0)
+
+    out_ap = dict(cur_ap)
+    base_skin_upd = {
+        'skinGloss': min(float(out_ap.get('skinGloss', 0.16)), 0.16),
+        'skinMetallic': 0.0,
+        'detailId': 0,
+        'detailPower': 0.0,
+    }
+    out_ap.update(base_skin_upd)
+    set_appear(base_skin_upd)
+
+    last_cheek = goal_cheek.tolist()
+    last_clip = 0.0
+    for it in range(max(1, int(max_iters))):
+        p = render_fn(f'v3_exp_{it}')
+        r_rgb = image(p)
+        last_clip = face_clip_pct(r_rgb)
+        try:
+            rcol = sample_photo_colors(r_rgb)
+        except ValueError:
+            break
+        last_cheek = [round(float(x), 1) for x in rcol['cheek']]
+        max_diff = float(np.max(np.abs(rcol['cheek'] - goal_cheek)))
+        if last_clip <= 1.2 and max_diff <= 6.5:
+            break
+
+        sc = np.array(out_ap.get('skinColor', [0.85, 0.76, 0.65, 1.0])[:3], dtype=np.float32)
+        gain = np.clip(goal_cheek / np.maximum(rcol['cheek'], 20.0), 0.70, 1.22)
+        if last_clip > 4.0:
+            gain = gain * 0.90
+        sc_new = np.clip(sc * (0.65 * gain + 0.35), 0.38, 1.0)
+        sc_mean = float(sc_new.mean())
+        sc_new = np.clip(sc_new, max(0.38, sc_mean - 0.18), min(1.0, sc_mean + 0.18))
+
+        desired_lip = rcol['cheek'] * lip_ratio
+        lc = np.array(out_ap.get('lipColor', [0.75, 0.52, 0.50, 0.56]), dtype=np.float32)
+        gain_l = np.clip(desired_lip / np.maximum(rcol['lip'], 20.0), 0.75, 1.28)
+        lc_rgb = np.clip(lc[:3] * (0.62 * gain_l + 0.38), 0.18, 0.95)
+        lc_alpha = float(lc[3]) if len(lc) > 3 else 0.56
+
+        upd = {
+            'skinColor': [round(float(x), 4) for x in sc_new] + [1.0],
+            'lipColor': [round(float(x), 4) for x in lc_rgb] + [lc_alpha],
+        }
+        out_ap.update(upd)
+        set_appear(upd)
+    else:
+        p = render_fn(f'v3_exp_{max_iters}')
+        r_rgb = image(p)
+        last_clip = face_clip_pct(r_rgb)
+        try:
+            last_cheek = [round(float(x), 1) for x in sample_photo_colors(r_rgb)['cheek']]
+        except ValueError:
+            pass
+
+    return out_ap, dict(
+        goal_cheek=[round(float(x), 1) for x in goal_cheek],
+        cheek_rgb=last_cheek,
+        clip_pct=round(float(last_clip), 2),
+        skin_color=out_ap.get('skinColor'),
+    )
 
 
 def optimize_appearance_assets(target_rgb, cur_ap, render_ap_fn, fast=False):

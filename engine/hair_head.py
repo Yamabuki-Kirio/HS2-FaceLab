@@ -44,20 +44,45 @@ def align_to_hs2_frame(rgb, size=512):
     return warped, pts_w, valid_mask
 
 
-def _segment_hair_mask(warped_rgb, pts_w, valid_mask):
-    """Segment photo hair mask cleanly across arbitrary backgrounds while isolating wispy bangs."""
-    h, w = warped_rgb.shape[:2]
-    lab = cv2.cvtColor(warped_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+def _face_anatomy_masks(pts_w, h=512, w=512):
+    """Build face oval, eyebrow exclusion, and neck masks in 512x512 aligned frame."""
+    oval_mask = np.zeros((h, w), dtype=np.uint8)
+    cv2.fillPoly(oval_mask, [np.round(pts_w[_FACE_OVAL]).astype(np.int32)], 1)
+    brow_exclude = np.zeros((h, w), dtype=np.uint8)
+    for b_idx in (_LEFT_BROW, _RIGHT_BROW):
+        bpoly = np.round(pts_w[b_idx]).astype(np.int32)
+        cv2.fillPoly(brow_exclude, [bpoly], 1)
+    brow_exclude = cv2.dilate(brow_exclude, np.ones((7, 7), np.uint8)) > 0
+    chin_y = float(pts_w[152, 1])
+    neck_box = (
+        (np.arange(h)[:, None] > chin_y - 22)
+        & (np.arange(w)[None, :] > pts_w[172, 0] - 8)
+        & (np.arange(w)[None, :] < pts_w[397, 0] + 8)
+    )
+    return oval_mask, brow_exclude, neck_box
 
-    # 1. Sample skin LAB median inside clean lower cheeks & nasal bridge
+
+def _sample_cheek_lab(lab, pts_w, valid_mask):
+    h, w = lab.shape[:2]
     skin_pts = np.array([pts_w[116], pts_w[117], pts_w[118], pts_w[345], pts_w[346], pts_w[347], pts_w[6]], dtype=np.int32)
     skin_vals = []
     for sx, sy in skin_pts:
         if 4 <= sx < w - 4 and 4 <= sy < h - 4 and valid_mask[sy, sx]:
             skin_vals.append(lab[sy - 3:sy + 4, sx - 3:sx + 4].reshape(-1, 3))
-    skin_lab = np.median(np.vstack(skin_vals), axis=0) if skin_vals else np.array([180.0, 134.0, 142.0], np.float32)
+    return np.median(np.vstack(skin_vals), axis=0) if skin_vals else np.array([180.0, 134.0, 142.0], np.float32)
 
-    # 2. Sample true background strictly from upper-left & upper-right valid corners (avoid hair at cheek height!)
+
+def _segment_hair_mask(warped_rgb, pts_w, valid_mask, lab=None, skin_lab=None, oval_mask=None, brow_exclude=None, neck_box=None):
+    """Segment photo hair mask cleanly across arbitrary backgrounds while isolating wispy bangs."""
+    h, w = warped_rgb.shape[:2]
+    if lab is None:
+        lab = cv2.cvtColor(warped_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    if skin_lab is None:
+        skin_lab = _sample_cheek_lab(lab, pts_w, valid_mask)
+    if oval_mask is None or brow_exclude is None or neck_box is None:
+        oval_mask, brow_exclude, neck_box = _face_anatomy_masks(pts_w, h=h, w=w)
+
+    # Sample true background strictly from upper-left & upper-right valid corners (avoid hair at cheek height!)
     v_rows = np.where(valid_mask.any(axis=1))[0]
     v_cols = np.where(valid_mask.any(axis=0))[0]
     y_top = int(v_rows.min()) if len(v_rows) else 0
@@ -73,21 +98,12 @@ def _segment_hair_mask(warped_rgb, pts_w, valid_mask):
     bg_med = np.median(bg_px, axis=0) if len(bg_px) else np.array([130.0, 128.0, 128.0], np.float32)
     diff_bg = np.linalg.norm(lab - bg_med[None, None, :], axis=2)
 
-    oval_mask = np.zeros((h, w), dtype=np.uint8)
-    cv2.fillPoly(oval_mask, [np.round(pts_w[_FACE_OVAL]).astype(np.int32)], 1)
-    brow_exclude = np.zeros((h, w), dtype=np.uint8)
-    for b_idx in (_LEFT_BROW, _RIGHT_BROW):
-        bpoly = np.round(pts_w[b_idx]).astype(np.int32)
-        cv2.fillPoly(brow_exclude, [bpoly], 1)
-    brow_exclude = cv2.dilate(brow_exclude, np.ones((7, 7), np.uint8)) > 0
-
     chin_y = float(pts_w[152, 1])
     diff_skin = np.linalg.norm(lab - skin_lab[None, None, :], axis=2)
 
     outside_face = (oval_mask == 0) & valid_mask
     upper_bg_not_cloth = np.zeros((h, w), dtype=bool)
-    upper_bg_not_cloth[:min(h, int(chin_y + 42)), :] = True
-    neck_box = (np.arange(h)[:, None] > chin_y - 22) & (np.arange(w)[None, :] > pts_w[172, 0] - 8) & (np.arange(w)[None, :] < pts_w[397, 0] + 8)
+    upper_bg_not_cloth[:min(h, int(chin_y + 72)), :] = True
     hair_outer = outside_face & upper_bg_not_cloth & (~neck_box) & (diff_bg > 18.0) & (diff_skin > 18.0)
 
     # Inside forehead: true dark hair strands (exclude soft facial shading)
@@ -108,10 +124,45 @@ def _segment_hair_mask(warped_rgb, pts_w, valid_mask):
     return clean & valid_mask
 
 
+def _brow_visibility_and_density(warped_rgb, lab, pts_w, valid_mask, skin_lab, oval_mask, brow_exclude, hair_mask):
+    """Measure eyebrow open-skin visibility [L, R] and continuous forehead bang density [L, M, R]."""
+    h, w = warped_rgb.shape[:2]
+    skin_l = float(skin_lab[0])
+    fh_zone = valid_mask & (oval_mask > 0) & (np.arange(h)[:, None] < HS2_EYE_L[1] - 16) & (~brow_exclude)
+    soft_hair = np.clip((skin_l - lab[..., 0] - 12.0) / 95.0, 0.0, 1.0) * fh_zone
+    fh_density = [
+        round(float(soft_hair[130:215, 175:229].mean()), 4),
+        round(float(soft_hair[130:215, 229:283].mean()), 4),
+        round(float(soft_hair[130:215, 283:337].mean()), 4),
+    ]
+
+    brow_vis = []
+    for b_idx in (_LEFT_BROW, _RIGHT_BROW):
+        bpts = pts_w[b_idx]
+        bx0 = max(0, int(np.floor(bpts[:, 0].min())) - 4)
+        bx1 = min(w, int(np.ceil(bpts[:, 0].max())) + 4)
+        by0 = max(0, int(np.floor(bpts[:, 1].min())) - 6)
+        by1 = min(h, int(np.ceil(bpts[:, 1].max())) + 4)
+        if bx1 <= bx0 or by1 <= by0:
+            brow_vis.append(0.8)
+            continue
+        vm = valid_mask[by0:by1, bx0:bx1]
+        if not np.any(vm):
+            brow_vis.append(0.8)
+            continue
+        open_skin = lab[by0:by1, bx0:bx1, 0][vm] > (skin_l - 58.0)
+        brow_vis.append(round(float(open_skin.mean()), 4))
+
+    return fh_density, brow_vis
+
+
 def extract_head_hair_profile(target_rgb):
-    """Extract target hair contour, cranium ratio, cheek wrap, forehead exposure, color & gloss."""
+    """Extract target hair contour, cranium ratio, cheek wrap, forehead density, brow visibility, length, color & gloss."""
     warped, pts_w, valid_mask = align_to_hs2_frame(target_rgb, size=512)
-    hair_mask = _segment_hair_mask(warped, pts_w, valid_mask)
+    lab = cv2.cvtColor(warped, cv2.COLOR_RGB2LAB).astype(np.float32)
+    skin_lab = _sample_cheek_lab(lab, pts_w, valid_mask)
+    oval_mask, brow_exclude, neck_box = _face_anatomy_masks(pts_w, h=512, w=512)
+    hair_mask = _segment_hair_mask(warped, pts_w, valid_mask, lab=lab, skin_lab=skin_lab, oval_mask=oval_mask, brow_exclude=brow_exclude, neck_box=neck_box)
 
     chin_y = float(pts_w[152, 1])
     forehead_y = float(pts_w[10, 1])
@@ -137,6 +188,16 @@ def extract_head_hair_profile(target_rgb):
         round(float(hair_mask[215:355, 130:190].mean()), 4),
         round(float(hair_mask[215:355, 322:382].mean()), 4),
     ]
+    fh_density, brow_vis = _brow_visibility_and_density(warped, lab, pts_w, valid_mask, skin_lab, oval_mask, brow_exclude, hair_mask)
+    jaw_band_occ = float((hair_mask[250:360, :] & (oval_mask[250:360, :] == 0)).mean())
+    below_chin_occ = float((hair_mask[370:490, :] & (~neck_box[370:490, :])).mean())
+    lower_occ = [round(jaw_band_occ, 4), round(below_chin_occ, 4)]
+
+    # Measure high-frequency horizontal dither/straw noise in lower outer hair (y >= 280)
+    gray = cv2.cvtColor(warped, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    dx_hf = np.abs(gray[:, 1:] - gray[:, :-1])
+    low_m = hair_mask[:, :-1] & (np.arange(512)[:, None] >= 280)
+    dither_noise = float(dx_hf[low_m].mean()) if np.any(low_m) else 0.0
 
     # Sample hair RGB & specular sheen estimate from crown band
     crown_px = warped[hair_mask & (np.arange(512)[:, None] < eye_y + 30)]
@@ -148,10 +209,14 @@ def extract_head_hair_profile(target_rgb):
         if len(mid_px) < 8:
             mid_px = crown_px
         hair_rgb = np.median(mid_px, axis=0).astype(np.float32)
-        gloss_est = float(np.clip((np.percentile(luma, 92) - np.percentile(luma, 45)) / 180.0, 0.15, 0.58))
+        gloss_est = float(np.clip((np.percentile(luma, 92) - np.percentile(luma, 45)) / 240.0, 0.16, 0.34))
     else:
         hair_rgb = np.array([28.0, 24.0, 22.0], np.float32)
-        gloss_est = 0.30
+        gloss_est = 0.24
+
+    hair_luma = float(hair_rgb @ np.array([0.299, 0.587, 0.114], np.float32))
+    scale_hc = 0.36 if hair_luma < 65.0 else 0.62
+    hair_c01 = [round(float(np.clip(x / 255.0 * scale_hc, 0.015, 0.88)), 4) for x in hair_rgb] + [1.0]
 
     sil32 = (cv2.resize(hair_mask.astype(np.uint8) * 255, (32, 32), interpolation=cv2.INTER_AREA) > 64).astype(np.uint8)
     return dict(
@@ -162,19 +227,25 @@ def extract_head_hair_profile(target_rgb):
         head_face_width_ratio=round(float(head_face_width_ratio), 4),
         crown_top_y=crown_top_y,
         forehead_occ=forehead_occ,
+        forehead_density=fh_density,
+        brow_vis=brow_vis,
         cheek_wrap=cheek_wrap,
+        lower_occ=lower_occ,
+        dither_noise=round(dither_noise, 2),
         hair_rgb=[round(float(x), 1) for x in hair_rgb],
-        hair_color_01=[round(float(np.clip(x / 255.0 * 0.65, 0.02, 0.90)), 4) for x in hair_rgb] + [1.0],
+        hair_color_01=hair_c01,
         hair_smoothness_init=round(gloss_est, 3),
     )
 
 
-def rank_hair_parts(profile, db_path, top_back=6, top_front=8, top_side=6):
-    """Rank clean HairDB back/front/side items against extracted target profile."""
+def rank_hair_parts(profile, db_path, top_back=10, top_front=12, top_side=5):
+    """Rank clean HairDB back/front/side items using density-aware, neck-adjacent & brow-visibility-aware scoring."""
     db = json.loads(Path(db_path).read_text(encoding='utf8'))
     t_sil = profile['silhouette_32'].astype(bool)
-    t_fh = np.array(profile['forehead_occ'], dtype=np.float32)
+    t_fd = np.array(profile.get('forehead_density', profile['forehead_occ']), dtype=np.float32)
+    t_bvis = np.array(profile.get('brow_vis', [0.75, 0.75]), dtype=np.float32)
     t_cw = np.array(profile['cheek_wrap'], dtype=np.float32)
+    t_low = np.array(profile.get('lower_occ', [0.22, 0.14]), dtype=np.float32)
     t_crown = float(profile['crown_top_y'])
 
     def _iou(a, b):
@@ -182,24 +253,56 @@ def rank_hair_parts(profile, db_path, top_back=6, top_front=8, top_side=6):
         uni = float(np.logical_or(a, b).sum())
         return inter / max(uni, 1.0)
 
+    def _neck_side(s):
+        return float(0.5 * (s[20:26, 9:13].mean() + s[20:26, 19:23].mean()))
+
+    t_ns = _neck_side(t_sil)
+
     ranked = {}
     for slot, top_k in (('front', top_front), ('back', top_back), ('side', top_side)):
         scored = []
         for ent in db['parts'].get(slot, []):
             sil = np.array(ent['silhouette_32'], dtype=bool)
             if slot == 'front':
-                # Bangs ROI (rows 6..15 in 32x32 grid) + forehead L/M/R exposure match
-                iou_bangs = _iou(t_sil[6:16, 8:24], sil[6:16, 8:24])
-                fh_dist = float(np.mean(np.abs(np.array(ent['forehead_occ'], np.float32) - t_fh)))
-                score = 0.55 * iou_bangs + 0.45 * (1.0 - min(fh_dist * 2.0, 1.0))
+                iou_bangs = _iou(t_sil[6:15, 8:24], sil[6:15, 8:24])
+                ent_fd = np.array(ent['forehead_occ'], np.float32) * 0.85
+                fd_dist = float(np.mean(np.abs(ent_fd - t_fd)))
+                est_bvis = np.array([
+                    1.0 - float(sil[12:15, 10:15].mean()) * 0.90,
+                    1.0 - float(sil[12:15, 17:22].mean()) * 0.90,
+                ], dtype=np.float32)
+                brow_dist = float(np.mean(np.abs(est_bvis - t_bvis)))
+                center_dist = abs(float(ent_fd[1]) - float(t_fd[1]))
+                score = (
+                    0.34 * (1.0 - min(fd_dist * 1.8, 1.0))
+                    + 0.34 * (1.0 - min(brow_dist * 1.6, 1.0))
+                    + 0.20 * iou_bangs
+                    + 0.12 * (1.0 - min(center_dist * 2.0, 1.0))
+                )
             elif slot == 'side':
                 iou_side = _iou(t_sil[12:26, :], sil[12:26, :])
                 cw_dist = float(np.mean(np.abs(np.array(ent['cheek_wrap'], np.float32) - t_cw)))
                 score = 0.60 * iou_side + 0.40 * (1.0 - min(cw_dist * 2.2, 1.0))
             else:
-                iou_back = _iou(t_sil[2:28, :], sil[2:28, :])
+                iou_upper = _iou(t_sil[2:20, :], sil[2:20, :])
+                iou_cheek = _iou(t_sil[14:24, :], sil[14:24, :])
+                cw_dist = float(np.mean(np.abs(np.array(ent['cheek_wrap'], np.float32) - t_cw)))
+                ns = _neck_side(sil)
+                ns_dist = abs(ns - t_ns)
+                if t_ns >= 0.30 and ns < 0.22:
+                    ns_dist += 0.35
+                jaw_proxy = float(sil[15:23, :].mean())
+                low_proxy = float(sil[23:31, :].mean())
+                len_dist = abs(jaw_proxy - t_low[0]) + 0.8 * abs(low_proxy - t_low[1])
                 cr_pen = abs(float(ent['crown_top_y']) - t_crown) / 80.0
-                score = 0.78 * iou_back + 0.22 * (1.0 - min(cr_pen, 1.0))
+                score = (
+                    0.28 * iou_upper
+                    + 0.22 * iou_cheek
+                    + 0.20 * (1.0 - min(ns_dist * 1.6, 1.0))
+                    + 0.14 * (1.0 - min(cw_dist * 2.0, 1.0))
+                    + 0.10 * (1.0 - min(len_dist * 1.5, 1.0))
+                    + 0.06 * (1.0 - min(cr_pen, 1.0))
+                )
             scored.append((float(score), ent['id'], ent['name']))
         scored.sort(reverse=True)
         ranked[slot] = scored[:top_k]
@@ -207,22 +310,43 @@ def rank_hair_parts(profile, db_path, top_back=6, top_front=8, top_side=6):
 
 
 def _hair_combo_score(target_prof, cand_rgb, emb_t):
-    """Score hair + head proportion match combining identity ensemble with hair contour IoU & forehead wrap."""
+    """Score hair + head proportion match combining identity, eye clarity, density & brow/neck-side visibility."""
     emb_c = identity.dual_embedding(cand_rgb)
     ds = identity.dual_similarity(emb_c, emb_t)
+    reg = identity.regional_scores(target_prof['warped_rgb'], cand_rgb)
     if ds is None:
         return -10.0, dict(ensemble=0.0, arcface=0.0, sface=0.0), 0.0, 0.0
+    eye_reg = float(reg.get('eyes', 0.0)) if reg else 0.0
     try:
         cp = extract_head_hair_profile(cand_rgb)
         t_s = target_prof['silhouette_32'].astype(bool)
         c_s = cp['silhouette_32'].astype(bool)
         iou = float(np.logical_and(t_s, c_s).sum() / max(np.logical_or(t_s, c_s).sum(), 1))
-        fh_err = float(np.mean(np.abs(np.array(cp['forehead_occ']) - np.array(target_prof['forehead_occ']))))
+        fd_err = float(np.mean(np.abs(np.array(cp['forehead_density']) - np.array(target_prof['forehead_density']))))
         cw_err = float(np.mean(np.abs(np.array(cp['cheek_wrap']) - np.array(target_prof['cheek_wrap']))))
-        fh_match = 1.0 - min(1.0, 0.6 * fh_err + 0.4 * cw_err)
+        fh_match = 1.0 - min(1.0, 0.60 * fd_err + 0.40 * cw_err)
+        brow_err = float(np.mean(np.abs(np.array(cp['brow_vis']) - np.array(target_prof['brow_vis']))))
+        brow_match = 1.0 - min(1.0, brow_err * 1.4)
+        dither_pen = max(0.0, float(cp['dither_noise']) - float(target_prof.get('dither_noise', 8.0)) - 4.0) / 25.0
+        low_pen = float(np.mean(np.abs(np.array(cp['lower_occ']) - np.array(target_prof['lower_occ']))))
+        t_ns = float(0.5 * (t_s[20:26, 9:13].mean() + t_s[20:26, 19:23].mean()))
+        c_ns = float(0.5 * (c_s[20:26, 9:13].mean() + c_s[20:26, 19:23].mean()))
+        neck_gap_pen = abs(c_ns - t_ns) + (0.28 if (t_ns >= 0.30 and c_ns < 0.22) else 0.0)
+        col_diff = float(np.linalg.norm(np.array(cp['hair_rgb'], np.float32) - np.array(target_prof['hair_rgb'], np.float32)))
+        hair_col_match = 1.0 - min(1.0, col_diff / 85.0)
     except ValueError:
-        iou, fh_match = 0.0, 0.0
-    obj = 0.62 * float(ds['ensemble']) + 0.24 * iou + 0.14 * fh_match
+        iou, fh_match, brow_match, hair_col_match, dither_pen, low_pen, neck_gap_pen = 0.0, 0.0, 0.0, 0.0, 0.1, 0.2, 0.2
+    obj = (
+        0.45 * float(ds['ensemble'])
+        + 0.14 * eye_reg
+        + 0.13 * iou
+        + 0.11 * fh_match
+        + 0.10 * brow_match
+        + 0.07 * hair_col_match
+        - 0.14 * neck_gap_pen
+        - 0.08 * dither_pen
+        - 0.06 * low_pen
+    )
     return obj, ds, iou, fh_match
 
 
@@ -245,7 +369,7 @@ def optimize_head_hair_live(
     out_dir.mkdir(parents=True, exist_ok=True)
     prof = extract_head_hair_profile(target_rgb)
     emb_t = identity.dual_embedding(target_rgb)
-    ranked = rank_hair_parts(prof, db_path, top_back=6, top_front=8, top_side=6)
+    ranked = rank_hair_parts(prof, db_path, top_back=10, top_front=12, top_side=5)
 
     best_s = init_sliders.copy()
     best_ab = {k: v.copy() for k, v in init_abmx.items()}
@@ -289,51 +413,77 @@ def optimize_head_hair_live(
     best_obj, best_ds = init_obj, dict(init_ds)
     changes = []
 
-    # 1. Seed initial photo color + smoothness cleanly before scanning hair parts
+    # 1. Seed initial photo color + controlled natural smoothness before scanning hair parts
     seed_ap = dict(best_ap)
     seed_ap['hairColor'] = prof['hair_color_01']
     seed_ap['hairSmoothness'] = prof['hair_smoothness_init']
-    seed_ap['hairMetallic'] = 0.05
-    seed_ap['hairSpecular'] = [0.20, 0.18, 0.17, 1.0]
+    seed_ap['hairMetallic'] = 0.02
+    seed_ap['hairSpecular'] = [0.10, 0.09, 0.09, 1.0]
     o, ds, _, _ = eval_hair('photo_col', seed_ap, best_headscale)
-    if o > best_obj and ds['ensemble'] >= best_ds['ensemble'] - 0.002:
+    if o >= best_obj - 0.002 and ds['ensemble'] >= best_ds['ensemble'] - 0.003:
         best_obj, best_ds, best_ap = o, ds, seed_ap
         changes.append('hairColor_init')
 
-    # Coordinate search Top Front -> Top Back -> Top Side (ensure current init IDs included)
-    front_cands = [hid for _, hid, _ in ranked['front']]
-    if best_ap['hairFrontId'] not in front_cands:
-        front_cands.insert(0, best_ap['hairFrontId'])
-    for hid in front_cands:
-        if hid == best_ap['hairFrontId']:
-            continue
-        cand = dict(best_ap, hairFrontId=int(hid))
-        o, ds, _, _ = eval_hair(f'front_{hid}', cand, best_headscale)
-        if o > best_obj + 0.0015 and ds['ensemble'] >= best_ds['ensemble'] - 0.005:
-            best_obj, best_ds, best_ap = o, ds, cand
-            changes.append(f'front={hid}')
-
+    # Coordinate search Top Back -> Top Front -> Joint Top-3xTop-3 -> Top Side (including side=0)
+    evaluated_combos = set()
+    back_scores = []
     back_cands = [hid for _, hid, _ in ranked['back']]
     if best_ap['hairBackId'] not in back_cands:
         back_cands.insert(0, best_ap['hairBackId'])
     for hid in back_cands:
-        if hid == best_ap['hairBackId']:
-            continue
         cand = dict(best_ap, hairBackId=int(hid))
+        combo = (int(cand['hairBackId']), int(cand['hairFrontId']), int(cand['hairSideId']))
+        evaluated_combos.add(combo)
+        if hid == best_ap['hairBackId']:
+            back_scores.append((best_obj, int(hid)))
+            continue
         o, ds, _, _ = eval_hair(f'back_{hid}', cand, best_headscale)
-        if o > best_obj + 0.0015 and ds['ensemble'] >= best_ds['ensemble'] - 0.005:
+        back_scores.append((o, int(hid)))
+        if o > best_obj + 0.0012 and ds['ensemble'] >= best_ds['ensemble'] - 0.005:
             best_obj, best_ds, best_ap = o, ds, cand
             changes.append(f'back={hid}')
 
-    side_cands = [hid for _, hid, _ in ranked['side']]
+    front_scores = []
+    front_cands = [hid for _, hid, _ in ranked['front']]
+    if best_ap['hairFrontId'] not in front_cands:
+        front_cands.insert(0, best_ap['hairFrontId'])
+    for hid in front_cands:
+        cand = dict(best_ap, hairFrontId=int(hid))
+        combo = (int(cand['hairBackId']), int(cand['hairFrontId']), int(cand['hairSideId']))
+        evaluated_combos.add(combo)
+        if hid == best_ap['hairFrontId']:
+            front_scores.append((best_obj, int(hid)))
+            continue
+        o, ds, _, _ = eval_hair(f'front_{hid}', cand, best_headscale)
+        front_scores.append((o, int(hid)))
+        if o > best_obj + 0.0012 and ds['ensemble'] >= best_ds['ensemble'] - 0.005:
+            best_obj, best_ds, best_ap = o, ds, cand
+            changes.append(f'front={hid}')
+
+    # Joint Top-3 Back x Top-3 Front pair evaluation (catches complementary lob + parted bangs pairs)
+    top3_back = [hid for _, hid in sorted(back_scores, reverse=True)[:3]]
+    top3_front = [hid for _, hid in sorted(front_scores, reverse=True)[:3]]
+    for bid in top3_back:
+        for fid in top3_front:
+            combo = (int(bid), int(fid), int(best_ap['hairSideId']))
+            if combo in evaluated_combos:
+                continue
+            evaluated_combos.add(combo)
+            cand = dict(best_ap, hairBackId=int(bid), hairFrontId=int(fid))
+            o, ds, _, _ = eval_hair(f'pair_{bid}_{fid}', cand, best_headscale)
+            if o > best_obj + 0.0012 and ds['ensemble'] >= best_ds['ensemble'] - 0.004:
+                best_obj, best_ds, best_ap = o, ds, cand
+                changes.append(f'pair={bid}+{fid}')
+
+    side_cands = [0] + [hid for _, hid, _ in ranked['side'] if hid != 0]
     if best_ap['hairSideId'] not in side_cands:
-        side_cands.insert(0, best_ap['hairSideId'])
+        side_cands.insert(1, best_ap['hairSideId'])
     for hid in side_cands:
         if hid == best_ap['hairSideId']:
             continue
         cand = dict(best_ap, hairSideId=int(hid))
         o, ds, _, _ = eval_hair(f'side_{hid}', cand, best_headscale)
-        if o > best_obj + 0.0015 and ds['ensemble'] >= best_ds['ensemble'] - 0.005:
+        if o > best_obj + 0.0010 and ds['ensemble'] >= best_ds['ensemble'] - 0.004:
             best_obj, best_ds, best_ap = o, ds, cand
             changes.append(f'side={hid}')
 
@@ -359,8 +509,8 @@ def optimize_head_hair_live(
     (grid_dir / 'grid.json').write_text(json.dumps(top9, ensure_ascii=False, indent=2), encoding='utf8')
 
     # 2. Fast headscale + bangs/side framing + hair sheen refinement (NO Reload!)
-    for sy in (0.96, 1.00, 1.04, 1.07):
-        for sx in (0.97, 1.00, 1.04):
+    for sy in (0.98, 1.00, 1.02, 1.03):
+        for sx in (0.98, 1.00, 1.02, 1.03):
             hs = [sx, sy, 1.0]
             if hs == best_headscale:
                 continue
@@ -385,8 +535,8 @@ def optimize_head_hair_live(
                 best_obj, best_ds, best_ap = o, ds, cand
                 changes.append(f'sidePos={sx_p:.3f},{sz_p:.3f}')
 
-    for sm in (0.18, 0.28, 0.40, 0.52):
-        for mt in (0.02, 0.07):
+    for sm in (0.16, 0.24, 0.32, 0.40):
+        for mt in (0.01, 0.05):
             cand = dict(best_ap, hairSmoothness=sm, hairMetallic=mt)
             o, ds, _, _ = eval_hair(f'mat_{int(sm*100)}_{int(mt*100)}', cand, best_headscale)
             if o > best_obj + 0.0006 and ds['ensemble'] >= best_ds['ensemble'] - 0.001:
@@ -394,7 +544,7 @@ def optimize_head_hair_live(
                 changes.append(f'smooth={sm:.2f},met={mt:.2f}')
 
     base_hc = np.array(best_ap['hairColor'][:3], dtype=np.float32)
-    for mult in (0.75, 1.0, 1.30):
+    for mult in (0.40, 0.65, 0.85, 1.0, 1.25):
         nhc = [round(float(np.clip(x * mult, 0.015, 0.92)), 4) for x in base_hc] + [1.0]
         cand = dict(best_ap, hairColor=nhc)
         o, ds, _, _ = eval_hair(f'hcol_{int(mult*100)}', cand, best_headscale)

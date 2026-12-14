@@ -102,6 +102,14 @@ def main():
         face_v2.apply_face_abmx(abmx)
         maker.apply(sliders)
 
+        # Closed-loop exposure calibration: keep bare 3D cheek RGB in non-clipped [208..232] range
+        ap_open, exp_diag = appearance.calibrate_skin_exposure(
+            target_rgb,
+            ap_open,
+            lambda tag: maker.render(tag, sliders, 0.18),
+        )
+        print(f'[V3 Exposure] {exp_diag}', flush=True)
+
         best_s, best_ab, best_ap_open, eye_u, eye_o, info = eye_studio.optimize_eyes_live(
             target_rgb,
             sliders,

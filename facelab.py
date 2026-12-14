@@ -167,7 +167,7 @@ class Window(QWidget):
         self.v3RollbackBtn=self.btn(left,'回退 V3 阶段',self.v3_rollback)
         left.addWidget(QLabel('分区贴图强度 (皮肤/眼周/唇/去阴影)'))
         self.ovSliders={}
-        for key,lbl,val in [('skin','皮肤',58),('eye','眼周',80),('lip','唇部',62),('shadow_lift','去阴影',64)]:
+        for key,lbl,val in [('skin','皮肤',80),('eye','眼周',88),('lip','唇部',80),('shadow_lift','去阴影',14)]:
             row=QHBoxLayout()
             row.addWidget(QLabel(lbl))
             sl=QSlider(Qt.Horizontal)

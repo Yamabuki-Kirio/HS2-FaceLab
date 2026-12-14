@@ -113,12 +113,12 @@ def main():
         print(f'[V3 Brows] obj: {brow_info["init_obj"]:.4f} -> {brow_info["best_obj"]:.4f} | '
               f'brow_reg: {brow_info["init_brow_reg"]:.3f} -> {brow_info["best_brow_reg"]:.3f} | changes={brow_info["changes"]}', flush=True)
 
-        # Capture unobstructed open base + BakeMesh UV for regional overlay
+        # Capture unobstructed open base + BakeMesh UV with headscale=reset (prevents FaceUv double-scaling!)
         request('faceoverlay', 'clearall')
+        request('headscale', 'reset')
         appearance.set_appear(dict(ap_v3_base, hairFrontId=0, hairSideId=0))
         time.sleep(0.55)
         face_v2.apply_face_abmx(abmx)
-        request('headscale', f'{headscale[0]:.4f},{headscale[1]:.4f},{headscale[2]:.4f}')
         if eye_u is not None:
             face_overlay.set_overlay(eye_u, mode='eyeunder')
         if brow_u is not None:
@@ -133,23 +133,25 @@ def main():
             face_overlay.set_overlay(ov_p, mode=mode)
             return maker.render('v3_c_uv_step', sliders, 0.16)
 
-        # Step 2: Bake Regional Youthful Skin/Lip Overlays across 3 balanced presets & score with hair ON
+        # Step 2: Bake Regional Youthful Skin/Lip/Brow Overlays across crisp presets & score with hair ON
+        # Each tuple: (tag, skin_op, eye_op, lip_op, shadow_lift, brow_op)
         presets = [
-            ('soft', 0.48, 0.74, 0.56, 0.68),
-            ('balanced', 0.58, 0.80, 0.62, 0.64),
-            ('rich', 0.66, 0.84, 0.66, 0.56),
+            ('decoupled_crisp', 0.78, 0.88, 0.80, 0.12, 0.0),
+            ('harmonized_bal', 0.80, 0.88, 0.82, 0.14, 0.82),
+            ('harmonized_rich', 0.85, 0.90, 0.86, 0.10, 0.88),
+            ('youthful_soft', 0.74, 0.86, 0.78, 0.22, 0.78),
         ]
         built = []
-        for ptag, sk_o, ey_o, lp_o, sh_l in presets:
+        for ptag, sk_o, ey_o, lp_o, sh_l, br_o in presets:
             # Ensure clean open-face render loop without faceover stacked on previous preset
             face_overlay.set_overlay(None, mode='over')
             ov_out = out_dir / f'v3_face_over_{ptag}.png'
             _, binfo = face_overlay.build_regional_face_overlay(
                 target_rgb, hs2_open_rgb, fuv_p, ov_out, _render_uv,
                 skin_opacity=sk_o, eye_opacity=ey_o, lip_opacity=lp_o, shadow_lift=sh_l,
-                exclude_brows=(brow_u is not None), de_bang=True, iters=3, lut=lut,
+                exclude_brows=(br_o <= 0.15), brow_opacity=br_o, de_bang=True, iters=5, lut=lut,
             )
-            built.append((ptag, sk_o, ey_o, lp_o, sh_l, ov_out, binfo))
+            built.append((ptag, sk_o, ey_o, lp_o, sh_l, br_o, ov_out, binfo))
 
         # Apply full hair & evaluate baseline + regional presets with V3 decomposed scoring
         face_overlay.set_overlay(None, mode='over')
@@ -171,13 +173,13 @@ def main():
 
         best_choice = None
         cand_scores = []
-        for ptag, sk_o, ey_o, lp_o, sh_l, ov_out, binfo in built:
+        for ptag, sk_o, ey_o, lp_o, sh_l, br_o, ov_out, binfo in built:
             face_overlay.set_overlay(ov_out, mode='over')
             sh = maker.render(f'v3_c_ov_{ptag}', sliders, 0.22)
             sc = v3_scoring.decomposed_scores(target_rgb, image(sh), hair_prof)
             ok, why = v3_scoring.guardrail_accept(sc_a, sc, freeze_bones=True)
             print(f'[V3 Overlay {ptag}] rmse={binfo["rmse_hist"]} guardrail={ok}({why}) scores={sc}', flush=True)
-            cand_scores.append((ptag, ov_out, sc, ok, dict(skin=sk_o, eye=ey_o, lip=lp_o, shadow_lift=sh_l)))
+            cand_scores.append((ptag, ov_out, sc, ok, dict(skin=sk_o, eye=ey_o, lip=lp_o, shadow_lift=sh_l, brow=br_o)))
             if ok and (best_choice is None or sc['overall'] > best_choice[2]['overall']):
                 best_choice = cand_scores[-1]
         if best_choice is None:

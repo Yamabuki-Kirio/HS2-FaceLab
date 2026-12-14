@@ -84,6 +84,7 @@ def extract_brow_profile(target_rgb):
         thick_curve=[round(float(v), 4) for v in thick_curve],
         peak_t=round(peak_idx / 4.0, 2),
         density=round(density, 3),
+        brow_luma=round(brow_luma, 1),
         brow_rgb=[round(float(x), 1) for x in brow_rgb],
         brow_color_01=[round(float(np.clip(x / 255.0 * 1.15, 0.06, 0.65)), 4) for x in brow_rgb] + [1.0],
         bang_occlusion=[round(s_l['bang_frac'], 3), round(s_r['bang_frac'], 3)],
@@ -150,7 +151,7 @@ def synthesize_eyebrow_under(brow_profile, out_png, tpl_path=None, size=1024):
         cv2.polylines(stroke_layer, [pts], False, val, max(1, int(round(1.15 * scale))), cv2.LINE_AA)
     stroke_layer = cv2.GaussianBlur(stroke_layer, (0, 0), 0.7 * scale)
 
-    dens = np.clip(base_layer + 0.62 * stroke_layer, 0.0, 0.78)
+    dens = np.clip(base_layer + 0.88 * stroke_layer, 0.0, 0.96)
     rgba = np.zeros((size, size, 4), dtype=np.uint8)
     rgba[..., 0] = np.round(219.0 + dens * 36.0).astype(np.uint8)
     rgba[..., 1] = np.round(99.0 + dens * 156.0).astype(np.uint8)
@@ -161,7 +162,7 @@ def synthesize_eyebrow_under(brow_profile, out_png, tpl_path=None, size=1024):
 
 
 def optimize_eyebrows_live(target_rgb, init_ap, z_init, abmx, sliders, render_fn, apply_abmx_fn, out_dir):
-    """Apply synthesized EyebrowUnder and tune eyebrowColor + layout/tilt live."""
+    """Search realistic vanilla brow IDs + EyebrowUnder with dark natural pigment & tune layout/tilt live."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     prof = extract_brow_profile(target_rgb)
@@ -174,17 +175,43 @@ def optimize_eyebrows_live(target_rgb, init_ap, z_init, abmx, sliders, render_fn
     def _nohair(ap):
         return {k: v for k, v in ap.items() if k not in hair_keys}
 
-    def brow_patch_score(t_rgb, c_rgb):
-        at = identity._align_512(t_rgb)
+    at_512 = identity._align_512(target_rgb)
+
+    def _poly_brow_contrast(rgb):
+        res = detectors()[1].process(rgb).multi_face_landmarks or []
+        if not res:
+            return 0.25
+        h_r, w_r = rgb.shape[:2]
+        pts = np.array([(lm.x * w_r, lm.y * h_r) for lm in res[0].landmark], dtype=np.float32)
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+        ratios = []
+        for u_idx, l_idx in ((_L_UPPER, _L_LOWER), (_R_UPPER, _R_LOWER)):
+            poly = np.vstack([pts[u_idx], pts[l_idx][::-1]])
+            bm = np.zeros((h_r, w_r), dtype=np.uint8)
+            cv2.fillPoly(bm, [np.round(poly).astype(np.int32)], 1)
+            sm = np.zeros((h_r, w_r), dtype=np.uint8)
+            skin_poly = poly + np.array([0.0, 11.0], np.float32)
+            cv2.fillPoly(sm, [np.round(skin_poly).astype(np.int32)], 1)
+            sm = sm & (~bm)
+            if np.any(bm) and np.any(sm):
+                b_luma = float(np.percentile(gray[bm > 0], 30))
+                s_luma = float(np.median(gray[sm > 0]))
+                ratios.append(float(np.clip((s_luma - b_luma) / max(s_luma, 80.0), 0.0, 1.0)))
+        return float(np.mean(ratios)) if ratios else 0.25
+
+    t_brow_contrast = _poly_brow_contrast(target_rgb)
+
+    def brow_patch_score(c_rgb):
         ac = identity._align_512(c_rgb)
-        if at is None or ac is None:
-            return 0.0
-        # Eyebrow band (above eye crease, avoiding upper hair fringes)
-        gt = cv2.cvtColor(at[168:214, 144:368], cv2.COLOR_RGB2GRAY).astype(np.float32)
+        if at_512 is None or ac is None:
+            return 0.0, 0.2
+        gt = cv2.cvtColor(at_512[168:214, 144:368], cv2.COLOR_RGB2GRAY).astype(np.float32)
         gc = cv2.cvtColor(ac[168:214, 144:368], cv2.COLOR_RGB2GRAY).astype(np.float32)
         gt = (gt - gt.mean()) / max(float(gt.std()), 1.0)
         gc = (gc - gc.mean()) / max(float(gc.std()), 1.0)
-        return float(np.clip(np.mean(gt * gc), -1.0, 1.0))
+        corr = float(np.clip(np.mean(gt * gc), -1.0, 1.0))
+        c_pen = abs(_poly_brow_contrast(c_rgb) - t_brow_contrast)
+        return corr, c_pen
 
     best_ap = dict(init_ap)
     best_z = np.array(z_init, dtype=np.float32)
@@ -199,10 +226,10 @@ def optimize_eyebrows_live(target_rgb, init_ap, z_init, abmx, sliders, render_fn
         p = render_fn(f'v3b_{tag}', sliders, 0.18)
         rr = image(p)
         ds = identity.dual_similarity(identity.dual_embedding(rr), emb_t) or dict(ensemble=0.0, arcface=0.0, sface=0.0)
-        br = brow_patch_score(target_rgb, rr)
+        br, c_pen = brow_patch_score(rr)
         rg = identity.regional_scores(target_rgb, rr) or dict(eyes=0.0)
         eye_b = float(rg.get('eyes', 0.0))
-        obj = 0.56 * float(ds['ensemble']) + 0.24 * br + 0.20 * eye_b
+        obj = 0.35 * float(ds['ensemble']) + 0.35 * br + 0.15 * eye_b - 0.15 * c_pen
         return obj, ds, br, cand
 
     init_obj, init_ds, init_br, _ = eval_brow('init_vanilla', best_ap, best_z, use_ov=False)
@@ -210,24 +237,42 @@ def optimize_eyebrows_live(target_rgb, init_ap, z_init, abmx, sliders, render_fn
     best_ov = None
     changes = []
 
-    # Try synthesized EyebrowUnder with soft warm ash-brown gains compensating skin under-blend
     base_col = np.array(prof['brow_color_01'][:3], dtype=np.float32)
-    for g in (1.25, 1.55, 1.85, 2.15):
-        bcol = [round(float(np.clip(x * g, 0.08, 0.72)), 4) for x in base_col] + [1.0]
+
+    # 1. Search realistic vanilla brow IDs FIRST at dark natural pigment, then tune brow darkness
+    dark_init = [round(float(np.clip(x * 0.26, 0.03, 0.14)), 4) for x in base_col] + [1.0]
+    for bid in (9, 6, 11, 16, 0, 5, 8, 10, 15, 17):
+        cand_ap = dict(best_ap, eyebrowId=int(bid), eyebrowColor=dark_init)
+        o, ds, br, eff = eval_brow(f'vid_{bid}', cand_ap, best_z, use_ov=False)
+        if o > best_obj + 0.0005 and ds['ensemble'] >= best_ds['ensemble'] - 0.012:
+            best_obj, best_ds, best_br, best_ap, best_ov = o, ds, br, eff, None
+            changes.append(f'eyebrowId={bid}')
+
+    for g in (0.14, 0.26, 0.42):
+        bcol = [round(float(np.clip(x * g, 0.03, 0.22)), 4) for x in base_col] + [1.0]
+        cand_ap = dict(best_ap, eyebrowColor=bcol)
+        o, ds, br, eff = eval_brow(f'vcol_{int(g*100)}', cand_ap, best_z, use_ov=False)
+        if o > best_obj + 0.0005 and ds['ensemble'] >= best_ds['ensemble'] - 0.012:
+            best_obj, best_ds, best_br, best_ap, best_ov = o, ds, br, eff, None
+            changes.append(f'browCol_g{int(g*100)}')
+
+    # 2. Try synthesized EyebrowUnder across dark-to-medium natural pigment scales
+    for g in (0.16, 0.30, 0.48, 0.70):
+        bcol = [round(float(np.clip(x * g, 0.035, 0.28)), 4) for x in base_col] + [1.0]
         cand_ap = dict(best_ap, eyebrowId=0, eyebrowColor=bcol)
         o, ds, br, eff = eval_brow(f'u_g{int(g*100)}', cand_ap, best_z, use_ov=True)
-        if o > best_obj + 0.0004 and ds['ensemble'] >= best_ds['ensemble'] - 0.0012:
+        if o > best_obj + 0.0005 and ds['ensemble'] >= best_ds['ensemble'] - 0.012:
             best_obj, best_ds, best_br, best_ap, best_ov = o, ds, br, eff, brow_png
             changes.append(f'eyebrowUnder_g{int(g*100)}')
 
-    # Fine-tune layout & tilt around z_best
+    # 3. Fine-tune layout & tilt around z_best
     use_flag = best_ov is not None
     steps = [(1, 0.05), (1, -0.05), (3, 0.05), (3, -0.05), (2, 0.05), (2, -0.05), (4, 0.04), (4, -0.04)]
     for idx_z, delta in steps:
         nz = best_z.copy()
         nz[idx_z] = float(np.clip(nz[idx_z] + delta, 0.0, 1.15 if idx_z < 4 else 1.0))
         o, ds, br, eff = eval_brow(f'z{idx_z}', best_ap, nz, use_ov=use_flag)
-        if o > best_obj + 0.0008 and ds['ensemble'] >= best_ds['ensemble'] - 0.0008:
+        if o > best_obj + 0.0008 and ds['ensemble'] >= best_ds['ensemble'] - 0.004:
             best_obj, best_ds, best_br, best_z, best_ap = o, ds, br, nz, eff
             changes.append(f'z{idx_z}{"+" if delta > 0 else "-"}')
 

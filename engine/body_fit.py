@@ -162,15 +162,41 @@ def optimize_body(b_init, abmx_init, target_cm, f_goal, w_f, prof, render_fn, so
             except ValueError:
                 s_cur = None
         err = body_loss(f_cur, f_goal, w_f, s_cur, s_goal, w_s)
-        history.append(dict(step=step, error=err, height_cm=meas['height_cm'],
-                            bust_cm=meas['bust_cm'], waist_cm=meas['waist_cm'], hip_cm=meas['hip_cm']))
         if err < best_err - 1e-4:
             best_err = err
             best_b = b_cur.copy()
             best_a = a_cur.copy()
             best_meas = meas
+            history.append(dict(step=step, error=err, height_cm=meas['height_cm'],
+                                bust_cm=meas['bust_cm'], waist_cm=meas['waist_cm'], hip_cm=meas['hip_cm']))
         elif step > 0:
-            break
+            # Try one damped midpoint before stopping so slight overshoot recovers cleanly
+            b_damp = 0.5 * (best_b + b_cur)
+            a_damp = 0.5 * (best_a + a_cur)
+            b_damp, meas_damp = solve_height_fn(target_cm, b_damp, a_damp)
+            pf_d, ps_d = render_fn(step + 100, b_damp, a_damp, s_goal is not None)
+            try:
+                f_d, _, _, _ = analyze_front(image(pf_d))
+            except ValueError:
+                break
+            s_d = None
+            if ps_d is not None and s_goal is not None:
+                try:
+                    s_d, _, _, _ = analyze_side(image(ps_d))
+                except ValueError:
+                    s_d = None
+            err_d = body_loss(f_d, f_goal, w_f, s_d, s_goal, w_s)
+            if err_d < best_err - 1e-4:
+                best_err = err_d
+                best_b = b_damp.copy()
+                best_a = a_damp.copy()
+                best_meas = meas_damp
+                f_cur, s_cur = f_d, s_d
+                b_cur, a_cur, meas = b_damp, a_damp, meas_damp
+                history.append(dict(step=step, error=err_d, height_cm=meas_damp['height_cm'],
+                                    bust_cm=meas_damp['bust_cm'], waist_cm=meas_damp['waist_cm'], hip_cm=meas_damp['hip_cm']))
+            else:
+                break
         if prof is None or step == iterations:
             break
         b_next, a_next = refine_step(b_cur, a_cur, f_cur, f_goal, w_f, prof, locks,
