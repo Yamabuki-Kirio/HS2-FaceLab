@@ -219,10 +219,16 @@ def extract_head_hair_profile(target_rgb):
     hair_c01 = [round(float(np.clip(x / 255.0 * scale_hc, 0.015, 0.88)), 4) for x in hair_rgb] + [1.0]
 
     sil32 = (cv2.resize(hair_mask.astype(np.uint8) * 255, (32, 32), interpolation=cv2.INTER_AREA) > 64).astype(np.uint8)
+    ex0 = max(0, int(pts_w[33, 0] - 4))
+    ex1 = min(512, int(pts_w[263, 0] + 5))
+    ey0 = max(0, int(eye_y - 24))
+    ey1 = min(512, int(eye_y + 12))
+    eye_occ = round(float(hair_mask[ey0:ey1, ex0:ex1].mean()), 4)
     return dict(
         warped_rgb=warped,
         hair_mask=hair_mask,
         silhouette_32=sil32,
+        eye_occ=eye_occ,
         cranium_ratio=round(float(cranium_ratio), 4),
         head_face_width_ratio=round(float(head_face_width_ratio), 4),
         crown_top_y=crown_top_y,
@@ -343,8 +349,9 @@ def _hair_combo_score(target_prof, cand_rgb, emb_t):
         neck_gap_pen = abs(c_ns - t_ns) + (0.28 if (t_ns >= 0.30 and c_ns < 0.22) else 0.0)
         col_diff = float(np.linalg.norm(np.array(cp['hair_rgb'], np.float32) - np.array(target_prof['hair_rgb'], np.float32)))
         hair_col_match = 1.0 - min(1.0, col_diff / 85.0)
+        eye_occ_pen = max(0.0, float(cp.get('eye_occ', 0.0)) - float(target_prof.get('eye_occ', 0.0)) - 0.025)
     except ValueError:
-        iou, fh_match, brow_match, hair_col_match, dither_pen, tie_dot_pen, low_pen, neck_gap_pen = 0.0, 0.0, 0.0, 0.0, 0.1, 0.0, 0.2, 0.2
+        iou, fh_match, brow_match, hair_col_match, dither_pen, tie_dot_pen, low_pen, neck_gap_pen, eye_occ_pen = 0.0, 0.0, 0.0, 0.0, 0.1, 0.0, 0.2, 0.2, 0.05
     obj = (
         0.45 * float(ds['ensemble'])
         + 0.14 * eye_reg
@@ -356,6 +363,7 @@ def _hair_combo_score(target_prof, cand_rgb, emb_t):
         - 0.12 * dither_pen
         - tie_dot_pen
         - 0.06 * low_pen
+        - 0.24 * eye_occ_pen
     )
     return obj, ds, iou, fh_match
 

@@ -286,6 +286,45 @@ def _crop_eyes_rgb(rgb):
     return aligned[192:268, 138:374]
 
 
+def _eye_contour_error(target_rgb, cand_rgb):
+    """Measure normalized 16-point upper/lower eyelid contour & aspect ratio error in aligned 512x512 frame."""
+    al_t = identity._align_512(target_rgb)
+    al_c = identity._align_512(cand_rgb)
+    if al_t is None or al_c is None:
+        return 0.0
+    det = detectors()[1]
+    rt = det.process(al_t).multi_face_landmarks or []
+    rc = det.process(al_c).multi_face_landmarks or []
+    if not rt or not rc:
+        return 0.0
+    pt = np.array([(lm.x * 512.0, lm.y * 512.0) for lm in rt[0].landmark], dtype=np.float32)
+    pc = np.array([(lm.x * 512.0, lm.y * 512.0) for lm in rc[0].landmark], dtype=np.float32)
+
+    l_idx = [33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7]
+    r_idx = [362, 398, 384, 385, 386, 387, 388, 466, 263, 249, 390, 373, 374, 380, 381, 382]
+
+    def _norm_ring(pts, idx, c0, c1):
+        w = max(float(np.linalg.norm(pts[c1] - pts[c0])), 12.0)
+        ctr = 0.5 * (pts[c0] + pts[c1])
+        return (pts[idx] - ctr) / w, w
+
+    lt, lw_t = _norm_ring(pt, l_idx, 33, 133)
+    lc, lw_c = _norm_ring(pc, l_idx, 33, 133)
+    rt_ring, rw_t = _norm_ring(pt, r_idx, 362, 263)
+    rc_ring, rw_c = _norm_ring(pc, r_idx, 362, 263)
+
+    l2 = 0.5 * (
+        float(np.mean(np.linalg.norm(lc - lt, axis=1)))
+        + float(np.mean(np.linalg.norm(rc_ring - rt_ring, axis=1)))
+    )
+    t_ar_l = float(abs(pt[145, 1] - pt[159, 1])) / lw_t
+    c_ar_l = float(abs(pc[145, 1] - pc[159, 1])) / lw_c
+    t_ar_r = float(abs(pt[374, 1] - pt[386, 1])) / rw_t
+    c_ar_r = float(abs(pc[374, 1] - pc[386, 1])) / rw_c
+    ar_err = 0.6 * (abs(c_ar_l - t_ar_l) + abs(c_ar_r - t_ar_r))
+    return float(l2 + ar_err)
+
+
 def eye_focus_score(target_rgb, cand_rgb, target_prof, emb_t, include_aegyosal=False):
     """Measure eye likeness using aligned ocular gradient/patch + Dual-Identity + iris proportion."""
     emb_c = identity.dual_embedding(cand_rgb)
@@ -313,15 +352,21 @@ def eye_focus_score(target_rgb, cand_rgb, target_prof, emb_t, include_aegyosal=F
         cp = extract_eye_profile(cand_rgb)
         size_pen = (
             abs(cp['iris_width_ratio'] - target_prof['iris_width_ratio']) * 1.4
-            + abs(cp['iris_vert_offset'] - target_prof['iris_vert_offset']) * 0.9
+            + abs(cp['iris_vert_offset'] - target_prof['iris_vert_offset']) * 2.2
         )
         t_mid = np.array(target_prof['iris_mid_rgb'], dtype=np.float32) / max(float(target_prof['sclera_luma']), 80.0)
         c_mid = np.array(cp['iris_mid_rgb'], dtype=np.float32) / max(float(cp['sclera_luma']), 80.0)
         iris_col_pen = float(np.linalg.norm(c_mid - t_mid))
-        t_peak = float(target_prof.get('catchlight', {}).get('peak_luma', 0.0))
-        c_peak = float(cp.get('catchlight', {}).get('peak_luma', 0.0))
-        if t_peak > 140.0:
-            hl_bonus = 0.015 if c_peak > 145.0 else -0.010
+        t_cl = target_prof.get('catchlight', {})
+        c_cl = cp.get('catchlight', {})
+        t_peak = float(t_cl.get('peak_luma', 0.0))
+        c_peak = float(c_cl.get('peak_luma', 0.0))
+        if t_peak > 130.0:
+            lum_sim = 1.0 - min(1.0, abs(c_peak - t_peak) / 90.0)
+            pos_err = float(np.hypot(float(c_cl.get('x', 0.0)) - float(t_cl.get('x', 0.0)),
+                                     float(c_cl.get('y', 0.0)) - float(t_cl.get('y', 0.0))))
+            pos_sim = 1.0 - min(1.0, pos_err / 0.45)
+            hl_bonus = 0.032 * (0.55 * lum_sim + 0.45 * pos_sim) - 0.012
         t_aeg = target_prof.get('aegyosal', {}) if include_aegyosal else None
         c_aeg = cp.get('aegyosal', {}) if include_aegyosal else None
         if t_aeg and c_aeg:
@@ -333,6 +378,7 @@ def eye_focus_score(target_rgb, cand_rgb, target_prof, emb_t, include_aegyosal=F
         size_pen = 0.25
         iris_col_pen = 0.15
 
+    contour_err = _eye_contour_error(target_rgb, cand_rgb)
     eye_reg = float(reg['eyes'])
     obj = (
         0.68 * float(ds['ensemble'])
@@ -341,6 +387,7 @@ def eye_focus_score(target_rgb, cand_rgb, target_prof, emb_t, include_aegyosal=F
         + hl_bonus
         - 0.10 * size_pen
         - 0.08 * iris_col_pen
+        - 0.18 * contour_err
         - (0.10 * aeg_pen if include_aegyosal else 0.0)
     )
     return obj, ds, eye_reg
@@ -357,6 +404,7 @@ def optimize_eyes_live(
     out_dir,
     eval_hair_ap=None,
     freeze_bones=True,
+    refine_eyelids=True,
 ):
     """Photo-driven Eye & Gaze optimization evaluated with target hair framing & locked bones."""
     import json
@@ -397,7 +445,7 @@ def optimize_eyes_live(
         apply_abmx_fn(best_ab)
 
     pw_init = float(np.clip(best_ap.get('pupilW', 0.62), 0.56, 0.72))
-    py_init = float(np.clip(best_ap.get('pupilY', 0.53), 0.45, 0.58))
+    py_init = float(np.clip(0.53 - prof['iris_vert_offset'] * 0.65, 0.48, 0.60))
     cl = prof['catchlight']
     hl_photo = [
         float(np.clip(0.50 + cl['x'] * 0.25, 0.36, 0.64)),
@@ -468,10 +516,10 @@ def optimize_eyes_live(
     ap_sweeps = [
         ('blackW', [(f'{bw:.2f}', dict(blackW=bw, blackH=bw)) for bw in [0.42, 0.48, 0.54]]),
         ('pupilW', [(f'{pw:.2f}', dict(pupilW=pw, pupilH=round(pw * 0.96, 4))) for pw in [0.60, 0.64, 0.68, 0.72]]),
-        ('pupilY', [(f'{py:.2f}', dict(pupilY=py)) for py in [0.49, 0.53, 0.57]]),
+        ('pupilY', [(f'{py:.2f}', dict(pupilY=py)) for py in [0.50, 0.54, 0.57, 0.60]]),
         ('hlId', [(str(hid), dict(hlId=hid)) for hid in [6, 13, 20, 44, 7]]),
         ('hlLayout', [('photo', dict(hlLayout=hl_photo)), ('center', dict(hlLayout=[0.5, 0.5, 0.5, 0.5]))]),
-        ('whiteShadow', [(f'{ws:.2f}', dict(whiteShadowScale=ws)) for ws in [0.16, 0.22, 0.28]]),
+        ('whiteShadow', [(f'{ws:.2f}', dict(whiteShadowScale=ws)) for ws in [0.18, 0.22, 0.24, 0.28]]),
         ('eyelashes', [(str(el), dict(eyelashesId=el)) for el in [6, 3, 5, 0]]),
         ('crease', [(f'{sid}_{a:.2f}', dict(eyeshadowId=sid, eyeshadowColor=[0.32, 0.22, 0.20, a])) for sid, a in [(0, 0.0), (1, 0.08), (24, 0.08)]]),
     ]
@@ -490,19 +538,19 @@ def optimize_eyes_live(
         if picked:
             changes.append(picked)
 
-    # 3. Optional micro eyelid slider pass ONLY when bones are unlocked (max delta +/-0.05)
-    if not freeze_bones:
-        for idx in [23, 24, 26, 28, 29, 30]:
-            lo = max(0.04, float(init_sliders[idx]) - 0.05, float(s0[idx]) - 0.30)
-            hi = min(0.96, float(init_sliders[idx]) + 0.05, float(s0[idx]) + 0.30)
+    # 3. Eyelid-contour-only slider refinement (leaves jaw/cheek/nose/mouth/brow & ABMX untouched)
+    if (not freeze_bones) or refine_eyelids:
+        for idx in [21, 22, 23, 24, 26, 27, 28, 29, 30]:
+            lo = max(0.04, float(init_sliders[idx]) - 0.08, float(s0[idx]) - 0.32)
+            hi = min(0.96, float(init_sliders[idx]) + 0.08, float(s0[idx]) + 0.32)
             for sgn in (+1.0, -1.0):
-                nv = float(np.clip(best_s[idx] + sgn * 0.025, lo, hi))
+                nv = float(np.clip(best_s[idx] + sgn * 0.04, lo, hi))
                 if abs(nv - float(best_s[idx])) < 1e-4:
                     continue
                 cs = best_s.copy()
                 cs[idx] = nv
                 o, ds, er = evaluate_state(f's{idx}', cs, best_ab, best_ap, best_u)
-                if _accept(o, ds, best_obj, best_ds, margin=0.0010):
+                if _accept(o, ds, best_obj, best_ds, margin=0.0006, ens_tol=0.0012):
                     best_obj, best_ds, best_ereg, best_s = o, ds, er, cs
                     changes.append(f's{idx}{"+" if sgn > 0 else "-"}')
                     break

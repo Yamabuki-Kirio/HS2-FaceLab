@@ -104,8 +104,11 @@ def _eyeball_cut_mask(h, w, pr):
     cut = np.ones((h, w), dtype=np.float32)
     for e_idx in ([33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7],
                   [362, 398, 384, 385, 386, 387, 388, 466, 263, 249, 390, 373, 374, 380, 381, 382]):
-        cv2.fillPoly(cut, [np.round(pr[e_idx]).astype(np.int32)], 0.0)
-    return cv2.GaussianBlur(cut, (5, 5), 1.1)
+        pts = pr[e_idx]
+        c = pts.mean(axis=0)
+        poly = np.round(c + 0.92 * (pts - c)).astype(np.int32)
+        cv2.fillPoly(cut, [poly], 0.0)
+    return cv2.GaussianBlur(cut, (3, 3), 0.75)
 
 
 def inpaint_hair_strands(warped_rgb, pr, include_brows=True):

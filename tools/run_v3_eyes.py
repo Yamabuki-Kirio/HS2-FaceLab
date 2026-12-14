@@ -13,6 +13,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools.client import WORK, request
+from tools.cards import read as read_card, face as card_face
 from engine import maker, face_v2, appearance, face_overlay, identity, eye_studio
 from engine.vision import image, detectors
 
@@ -112,6 +113,29 @@ def main():
         )
         print(f'[V3 Exposure] {exp_diag}', flush=True)
 
+        # Anchor eye-group sliders [19:32] between Cycle2b and V2_B (if present) using live eye_focus_score
+        v2_ov_card = WORK / 'v2_card_overlay.png'
+        if v2_ov_card.exists():
+            _, b_v2ov = read_card(v2_ov_card)
+            sv_v2 = np.array(card_face(b_v2ov)['shapeValueFace'], dtype=np.float32)
+            sliders_v2eye = sliders.copy()
+            sliders_v2eye[19:32] = sv_v2[19:32]
+            if float(np.abs(sliders_v2eye[19:32] - sliders[19:32]).max()) > 1e-3:
+                ep_a = eye_studio.extract_eye_profile(target_rgb)
+                emb_a = identity.dual_embedding(target_rgb)
+                ap_chk = dict(ap_open, **{k: ap_hair[k] for k in hair_keys if k in ap_hair})
+                appearance.set_appear(ap_chk)
+                time.sleep(0.45)
+                face_v2.apply_face_abmx(abmx)
+                o_cur, ds_cur, er_cur = eye_studio.eye_focus_score(target_rgb, image(maker.render('v3_anc_cur', sliders, 0.20)), ep_a, emb_a)
+                o_v2e, ds_v2e, er_v2e = eye_studio.eye_focus_score(target_rgb, image(maker.render('v3_anc_v2e', sliders_v2eye, 0.20)), ep_a, emb_a)
+                adopted = o_v2e > o_cur
+                print(f'[V3 EyeAnchor] cur={o_cur:.4f}(reg={er_cur:.3f},ens={ds_cur["ensemble"]:.4f}) vs v2eye={o_v2e:.4f}(reg={er_v2e:.3f},ens={ds_v2e["ensemble"]:.4f}) -> adopted_v2eye={adopted}', flush=True)
+                if adopted:
+                    sliders = sliders_v2eye
+                appearance.set_appear({k: v for k, v in ap_open.items() if k not in hair_keys})
+                time.sleep(0.35)
+
         best_s, best_ab, best_ap_open, eye_u, eye_o, info = eye_studio.optimize_eyes_live(
             target_rgb,
             sliders,
@@ -123,6 +147,7 @@ def main():
             out_dir,
             eval_hair_ap=ap_hair,
             freeze_bones=True,
+            refine_eyelids=True,
         )
         print(f'[V3 Eyes] profile={info["profile"]}', flush=True)
         print(f'[V3 Eyes] evals={info["evals"]} eye_obj: {info["init_obj"]:.4f} -> {info["best_obj"]:.4f} | '

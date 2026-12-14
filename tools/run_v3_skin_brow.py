@@ -136,10 +136,10 @@ def main():
         # Step 2: Bake Regional Youthful Skin/Lip/Brow Overlays across crisp presets & score with hair ON
         # Each tuple: (tag, skin_op, eye_op, lip_op, shadow_lift, brow_op)
         presets = [
-            ('decoupled_crisp', 0.78, 0.88, 0.80, 0.12, 0.0),
-            ('harmonized_bal', 0.80, 0.88, 0.82, 0.14, 0.82),
-            ('harmonized_rich', 0.85, 0.90, 0.86, 0.10, 0.88),
-            ('youthful_soft', 0.74, 0.86, 0.78, 0.22, 0.78),
+            ('decoupled_crisp', 0.78, 0.92, 0.80, 0.12, 0.0),
+            ('harmonized_bal', 0.80, 0.92, 0.82, 0.14, 0.84),
+            ('harmonized_rich', 0.85, 0.94, 0.86, 0.10, 0.88),
+            ('youthful_soft', 0.74, 0.90, 0.78, 0.22, 0.78),
         ]
         built = []
         for ptag, sk_o, ey_o, lp_o, sh_l, br_o in presets:
