@@ -31,9 +31,11 @@ def extract_eye_profile(target_rgb):
     pts = np.array([(lm.x * w, lm.y * h) for lm in res[0].landmark], dtype=np.float32)
 
     limbal_px, mid_px, inner_px, core_px, sclera_px = [], [], [], [], []
-    width_ratios, height_ratios, v_offsets, covs, lash_strs = [], [], [], [], []
+    width_ratios, height_ratios, v_offsets, covs, lash_strs, eye_areas, dark_irises = [], [], [], [], [], [], []
     hl_offsets, hl_lumas = [], []
 
+    ipd = max(20.0, float(np.linalg.norm(pts[473] - pts[468])))
+    gray_full = cv2.cvtColor(target_rgb, cv2.COLOR_RGB2GRAY)
     L_cie = cv2.cvtColor(target_rgb, cv2.COLOR_RGB2LAB)[..., 0].astype(np.float32) / 2.55
     ck_vals = []
     for idx in (205, 50, 425, 280):
@@ -76,6 +78,8 @@ def extract_eye_profile(target_rgb):
         tmp_u8 = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
         cv2.fillPoly(tmp_u8, [np.round(pts[poly_idx] - np.array([x0, y0])).astype(np.int32)], 1)
         eye_mask = tmp_u8 > 0
+        eye_areas.append(float(eye_mask.sum()) / (ipd * ipd))
+        dark_irises.append(float((eye_mask & (gray_full[y0:y1, x0:x1] < 85)).sum()) / (ipd * ipd))
 
         limbal_px.append(patch[eye_mask & (rr >= 0.72) & (rr <= 0.96)])
         mid_px.append(patch[eye_mask & (rr >= 0.42) & (rr <= 0.74)])
@@ -131,6 +135,8 @@ def extract_eye_profile(target_rgb):
         iris_vert_offset=float(np.mean(v_offsets)),
         upper_lid_iris_cov=float(np.mean(covs)) if covs else 0.18,
         lash_edge_strength=float(np.mean(lash_strs)) if lash_strs else 0.45,
+        eye_area=float(np.mean(eye_areas)) if eye_areas else 0.054,
+        dark_iris_area=float(np.mean(dark_irises)) if dark_irises else 0.030,
         catchlight=dict(x=float(hl_xy[0]), y=float(hl_xy[1]), peak_luma=hl_peak),
         sclera_luma=sc_luma,
         aegyosal=extract_aegyosal_profile(target_rgb),
@@ -372,6 +378,8 @@ def eye_focus_score(target_rgb, cand_rgb, target_prof, emb_t, include_aegyosal=F
             + abs(cp['iris_height_ratio'] - target_prof['iris_height_ratio']) * 0.6
             + abs(cp.get('upper_lid_iris_cov', 0.18) - target_prof.get('upper_lid_iris_cov', 0.18)) * 1.2
             + abs(cp.get('lash_edge_strength', 0.45) - target_prof.get('lash_edge_strength', 0.45)) * 0.55
+            + abs(cp.get('eye_area', 0.054) - target_prof.get('eye_area', 0.054)) * 8.0
+            + abs(cp.get('dark_iris_area', 0.030) - target_prof.get('dark_iris_area', 0.030)) * 10.0
         )
         t_mid = np.array(target_prof['iris_mid_rgb'], dtype=np.float32) / max(float(target_prof['sclera_luma']), 80.0)
         c_mid = np.array(cp['iris_mid_rgb'], dtype=np.float32) / max(float(cp['sclera_luma']), 80.0)
@@ -494,7 +502,7 @@ def optimize_eyes_live(
         0.50,
         0.50,
     ]
-    sclera_tint = float(np.clip(0.95 + (prof['sclera_luma'] - 185.0) / 1400.0, 0.94, 0.99))
+    sclera_tint = float(np.clip(0.96 + (prof['sclera_luma'] - 180.0) / 1000.0, 0.96, 1.00))
 
     eval_idx = [0]
     cur_u = ['UNSET']
@@ -558,7 +566,7 @@ def optimize_eyes_live(
         ('blackW', [(f'{bw:.2f}', dict(blackW=bw, blackH=bw)) for bw in [0.42, 0.48, 0.54]]),
         ('pupilW', [(f'{pw:.2f}', dict(pupilW=pw, pupilH=round(pw * 0.96, 4))) for pw in [0.56, 0.60, 0.64, 0.68, 0.72]]),
         ('hlLayout', [('photo', dict(hlLayout=hl_photo)), ('center', dict(hlLayout=[0.5, 0.5, 0.5, 0.5]))]),
-        ('whiteShadow', [(f'{ws:.2f}', dict(whiteShadowScale=ws)) for ws in [0.18, 0.22, 0.24, 0.28]]),
+        ('whiteShadow', [(f'{ws:.2f}', dict(whiteShadowScale=ws)) for ws in [0.06, 0.12, 0.18, 0.24]]),
         ('eyelashes', [(str(el), dict(eyelashesId=el)) for el in [0, 3, 5, 6, 7]]),
         ('crease', [(f'{sid}_{a:.2f}', dict(eyeshadowId=sid, eyeshadowColor=[0.32, 0.22, 0.20, a])) for sid, a in [(0, 0.0), (1, 0.08), (24, 0.08)]]),
     ]
@@ -620,7 +628,7 @@ def optimize_eyes_live(
     if aeg_str >= 0.25:
         best_aeg_obj, _, _ = evaluate_state('aeg_base', best_s, best_ab, best_ap, best_u, include_aegyosal=True)
         picked_aeg = None
-        for did, pw in [(0, 0.0), (14, 0.30), (15, 0.25), (15, 0.35), (15, 0.45), (16, 0.30), (16, 0.45)]:
+        for did, pw in [(0, 0.0), (14, 0.20), (15, 0.18), (15, 0.26), (15, 0.34), (16, 0.22)]:
             cand = dict(best_ap, detailId=did, detailPower=pw)
             if cand.get('detailId') == best_ap.get('detailId') and abs(float(cand.get('detailPower', 0.0)) - float(best_ap.get('detailPower', 0.0))) < 1e-4:
                 continue

@@ -25,8 +25,9 @@ def test_self_and_anti_symmetry():
     rgb = _sample_portrait()
     p1 = visual_audit.extract_visual_profile(rgb)
     for req_key in (
-        'visible_upper_third', 'fh_w_055', 'fh_w_070', 'fh_w_085',
+        'visible_upper_third', 'fh_area', 'fh_taper', 'fh_w_055', 'fh_w_070', 'fh_w_085',
         'mid_third', 'lower_third', 'eye_width', 'intercanthal',
+        'eye_area', 'dark_iris_area', 'undereye_a_gap',
         'chin_roundness', 'cheek_fullness', 'cheek_hair_occ',
         'undereye_luma_gap', 'nose_bridge_contrast', 'upper_lid_iris_cov',
     ):
@@ -125,6 +126,52 @@ def test_bidirectional_center_occ_pen():
     assert _pen(0.20, 0.14) == 0.0
 
 
+def test_v36_skin_immunity_spider_strands_and_ear_vis():
+    import cv2
+    rgb = _sample_portrait()
+    warped, pts_w, valid_mask = hair_head.align_to_hs2_frame(rgb, size=512)
+    ipd = float(np.linalg.norm(pts_w[473] - pts_w[468]))
+    eye_y = 0.5 * (float(pts_w[468, 1]) + float(pts_w[473, 1]))
+    mid_x = 0.5 * (float(pts_w[468, 0]) + float(pts_w[473, 0]))
+
+    # 1. Outer cheek hair streaks near landmarks 116/345 must NOT pollute inner-face skin_lab
+    polluted = warped.copy()
+    for idx in (116, 345):
+        px, py = int(round(pts_w[idx, 0])), int(round(pts_w[idx, 1]))
+        polluted[max(0, py - 18):min(512, py + 18), max(0, px - 18):min(512, px + 18)] = (20, 18, 18)
+    lab_p = cv2.cvtColor(polluted, cv2.COLOR_RGB2LAB).astype(np.float32)
+    skin_lab_p = hair_head._sample_cheek_lab(lab_p, pts_w, valid_mask)
+    assert skin_lab_p[0] > 180.0, f'Outer cheek dark hair polluted skin_lab: {skin_lab_p}'
+
+    # 2. Two thin vertical spider-leg bang strands above oval_top_y must NOT fool apex hairline below true dome
+    bald_ref = WORK / 'v3' / 'hair_db' / 'back_0.jpg'
+    base_rgb = image(bald_ref) if bald_ref.exists() else warped
+    w_b, pts_b, _ = hair_head.align_to_hs2_frame(base_rgb, size=512)
+    ey_b = 0.5 * (float(pts_b[468, 1]) + float(pts_b[473, 1]))
+    mx_b = 0.5 * (float(pts_b[468, 0]) + float(pts_b[473, 0]))
+    ipd_b = float(np.linalg.norm(pts_b[473] - pts_b[468]))
+    spider = w_b.copy()
+    sy0, sy1 = max(0, int(ey_b - 1.1 * ipd_b)), max(0, int(ey_b - 0.35 * ipd_b))
+    for off in (-18, 18):
+        cx = int(round(mx_b + off))
+        spider[sy0:sy1, cx - 2:cx + 2] = (22, 20, 20)
+    vp_sp = visual_audit.extract_visual_profile(spider)
+    assert vp_sp['visible_upper_third'] > 0.72, f"Thin wispy strands tricked hairline low: {vp_sp['visible_upper_third']}"
+
+    # 3. Check eye_area, dark_iris_area, undereye_a_gap, fh_area, fh_taper & ear_vis bounds
+    assert 0.02 < vp_sp['eye_area'] < 0.12
+    assert 0.01 < vp_sp['dark_iris_area'] <= vp_sp['eye_area']
+    assert vp_sp['fh_area'] > 0.35 and vp_sp['fh_taper'] > 0.5
+    ear_b50 = WORK / 'v3' / 'hair_db' / 'back_50.jpg'
+    ear_b0 = WORK / 'v3' / 'hair_db' / 'back_0.jpg'
+    if ear_b50.exists() and ear_b0.exists():
+        hp50 = hair_head.extract_head_hair_profile(image(ear_b50))
+        hp0 = hair_head.extract_head_hair_profile(image(ear_b0))
+        assert hp50['ear_vis'] > hp0['ear_vis'] + 0.005, (
+            f"Expected exposed ears on back_50 ({hp50['ear_vis']}) > back_0 ({hp0['ear_vis']})"
+        )
+
+
 def main():
     test_self_and_anti_symmetry()
     print('  [PASS] test_self_and_anti_symmetry')
@@ -134,6 +181,8 @@ def main():
     print('  [PASS] test_forehead_width_and_cheek_hair_occ')
     test_bidirectional_center_occ_pen()
     print('  [PASS] test_bidirectional_center_occ_pen')
+    test_v36_skin_immunity_spider_strands_and_ear_vis()
+    print('  [PASS] test_v36_skin_immunity_spider_strands_and_ear_vis')
     print('VisualAudit offline unit suite: ALL PASSED')
 
 

@@ -77,6 +77,30 @@ public sealed partial class FaceLab {
         return FmtVec3(s);
     }
 
+    string FaceShift(ChaControl c, string[] args) {
+        var bc = c.GetComponent<BoneController>();
+        if (!bc) throw new Exception("ABMX controller unavailable");
+        if (args.Length > 1) {
+            if (args[1] == "reset") {
+                var mr = bc.GetModifier("cf_J_FaceBase", BoneLocation.BodyTop);
+                if (mr != null) {
+                    var p = mr.CoordinateModifiers[0].PositionModifier;
+                    mr.CoordinateModifiers[0].PositionModifier = new Vector3(p.x, 0f, p.z);
+                    bc.NeedsFullRefresh = true;
+                }
+            } else {
+                float dy = Mathf.Clamp(float.Parse(args[1], Inv), -0.06f, 0.08f);
+                var m = bc.GetOrAddModifier("cf_J_FaceBase", BoneLocation.BodyTop);
+                var p = m.CoordinateModifiers[0].PositionModifier;
+                m.CoordinateModifiers[0].PositionModifier = new Vector3(p.x, dy, p.z);
+                bc.NeedsFullRefresh = true;
+            }
+        }
+        var cur = bc.GetModifier("cf_J_FaceBase", BoneLocation.BodyTop);
+        float y = cur != null ? cur.CoordinateModifiers[0].PositionModifier.y : 0f;
+        return y.ToString("R", Inv);
+    }
+
     string FaceAbmx(ChaControl c, string[] args) {
         var bc = c.GetComponent<BoneController>();
         if (!bc) throw new Exception("ABMX controller unavailable");

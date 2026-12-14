@@ -4,11 +4,12 @@ import shutil
 import time
 import uuid
 from pathlib import Path
+import cv2
 import numpy as np
 from PIL import Image
 from tools.client import WORK, request
-from . import maker, appearance, face_v2, face_overlay, eye_studio, hair_head, brow_studio, v3_scoring, regions
-from .vision import image, analyze
+from . import maker, appearance, face_v2, face_overlay, eye_studio, hair_head, brow_studio, v3_scoring, regions, identity
+from .vision import detectors, image, analyze
 
 HAIR_DB_PATH = Path(__file__).resolve().parents[1] / 'models' / 'hair_db.json'
 ANGLES = [('0° 正脸', 0.0, 0.0), ('+25° 右侧', 25.0, 0.0), ('-25° 左侧', -25.0, 0.0), ('+58° 大侧', 58.0, -3.0)]
@@ -352,6 +353,103 @@ def run_brows_stage(proj):
     return ids[0], info
 
 
+def _estimate_lip_gloss(target_rgb):
+    """Estimate natural lip specular gloss in [0.06, 0.28] directly from target portrait lips."""
+    res = detectors()[1].process(target_rgb).multi_face_landmarks or []
+    if not res:
+        return 0.16
+    h, w = target_rgb.shape[:2]
+    pts = np.array([(lm.x * w, lm.y * h) for lm in res[0].landmark], dtype=np.float32)
+    lip_pts = np.round(pts[[61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146]]).astype(np.int32)
+    m = np.zeros((h, w), dtype=np.uint8)
+    cv2.fillPoly(m, [lip_pts], 1)
+    if not np.any(m > 0):
+        return 0.16
+    l_cie = cv2.cvtColor(target_rgb, cv2.COLOR_RGB2LAB)[..., 0].astype(np.float32) / 2.55
+    vals = l_cie[m > 0]
+    spec = float(np.percentile(vals, 95) - np.percentile(vals, 50))
+    return round(float(np.clip(0.05 + (spec - 6.0) / 110.0, 0.06, 0.28)), 3)
+
+
+def run_proportion_guard_fix(proj):
+    """Targeted single-axis guard fix ONLY if 3-thirds / 5-eyes proportion_guard_ok is False."""
+    from . import visual_audit
+    from .project import memory, uid
+    parent, x, z, ab30, ap, eye_u, brow_u, hs, ov = _active_seed(proj)
+    target_rgb = image(proj.folder / 'target.png')
+    t_vp = visual_audit.extract_visual_profile(target_rgb)
+
+    with maker.session(proj.iris_template(proj.iris(parent))):
+        ab_use = _ensure_abmx_init(ab30)
+        ap_use = ap if ap else appearance.read_appear()
+        _sync_appear_session(proj, parent, x, z, ab_use, ap_use, eye_u=eye_u, brow_u=brow_u, hs=hs, ov=ov)
+        p_base = maker.render(f'v3p_pg_base_{uid()}', x, 0.18)
+        c_vp = visual_audit.extract_visual_profile(image(p_base))
+        cmp0 = visual_audit.compare_visual_profiles(t_vp, c_vp)
+        if cmp0['proportion_guard_ok']:
+            request('faceoverlay', 'clearall')
+            request('headscale', 'reset')
+            return parent, dict(skipped=True, guard_ok=True)
+
+        emb_t = identity.dual_embedding(target_rgb)
+        base_ens = float((identity.dual_similarity(identity.dual_embedding(image(p_base)), emb_t) or {'ensemble': 0.0})['ensemble'])
+        best_x = x.copy()
+        best_cmp = cmp0
+        best_gscore = float(cmp0['scores']['proportion_guard_score'])
+        changes = []
+
+        # Ordered targeted axes paired with the exact guard delta they govern
+        axes = [
+            ('intercanthal', 0.035, 21, -1.0, (0.08, 0.16)),
+            ('eye_width', 0.030, 23, 1.0, (0.08, 0.16)),
+            ('mid_third', 0.045, 20, -1.0, (0.08, 0.16)),
+            ('mid_third', 0.045, 32, 1.0, (0.08, 0.16)),
+            ('lower_third', 0.045, 5, 1.0, (0.08, 0.16)),
+        ]
+        for key, tol, s_idx, _, steps in axes:
+            cur_d = float(best_cmp['deltas'].get(key, 0.0))
+            if abs(cur_d) <= tol:
+                continue
+            for sgn in (-1.0, 1.0):
+                for st in steps:
+                    cand_x = best_x.copy()
+                    cand_x[s_idx] = float(np.clip(best_x[s_idx] + sgn * st, 0.04, 0.96))
+                    if abs(cand_x[s_idx] - best_x[s_idx]) < 1e-4:
+                        continue
+                    pr_p = maker.render(f'v3p_pg_{s_idx}_{uid()}', cand_x, 0.16)
+                    rr = image(pr_p)
+                    ens = float((identity.dual_similarity(identity.dual_embedding(rr), emb_t) or {'ensemble': 0.0})['ensemble'])
+                    if ens < base_ens - 0.015:
+                        continue
+                    c_r = visual_audit.compare_visual_profiles(t_vp, visual_audit.extract_visual_profile(rr))
+                    new_d = abs(float(c_r['deltas'].get(key, 0.0)))
+                    if new_d < abs(float(best_cmp['deltas'].get(key, 0.0))) - 0.004 and float(c_r['scores']['proportion_guard_score']) >= best_gscore - 0.005:
+                        best_x, best_cmp, best_gscore = cand_x, c_r, float(c_r['scores']['proportion_guard_score'])
+                        changes.append(f's{s_idx}={cand_x[s_idx]:.2f}')
+            if best_cmp['proportion_guard_ok']:
+                break
+
+        if not changes:
+            request('faceoverlay', 'clearall')
+            request('headscale', 'reset')
+            return parent, dict(skipped=True, guard_ok=best_cmp['proportion_guard_ok'])
+
+        seed = uuid.uuid4().int >> 96
+        eu_rec = _copy_asset(eye_u, proj.folder, 'eye_u') if eye_u else None
+        bu_rec = _copy_asset(brow_u, proj.folder, 'brow_u') if brow_u else None
+        cid = proj.capture(
+            best_x, [parent], seed, '比例护栏校正', z,
+            abmx30=ab_use, appear=ap_use, overlay=ov, eye_under=eu_rec, brow_under=bu_rec, headscale=hs,
+        )
+        peak = [memory() or 0]
+        request('faceoverlay', 'clearall')
+        request('headscale', 'reset')
+
+    _append_round(proj, parent, [cid], seed, '比例护栏校正', time.monotonic(), peak)
+    record_checkpoint(proj, 'proportion_guard', cid, proj.data['cursor'], meta={'changes': changes, 'guard_ok': best_cmp['proportion_guard_ok']})
+    return cid, dict(changes=changes, guard_ok=best_cmp['proportion_guard_ok'])
+
+
 def run_overlay_stage(proj, weights=None):
     from .project import digest, memory, uid
     t0 = time.monotonic()
@@ -415,10 +513,10 @@ def run_overlay_stage(proj, weights=None):
         if hs and hs != [1.0, 1.0, 1.0]:
             request('headscale', f'{hs[0]:.4f},{hs[1]:.4f},{hs[2]:.4f}')
 
-        # Render all 9 candidates cleanly with full hair & natural lipGloss
+        # Render all 9 candidates cleanly with full hair, target-estimated lipGloss & non-doubling brow/lip alpha
         eu_rec = _copy_asset(eye_u, proj.folder, 'eye_u') if eye_u else None
         bu_rec = _copy_asset(brow_u, proj.folder, 'brow_u') if brow_u else None
-        ap_lip = dict(ap_use, lipGloss=0.30)
+        est_gloss = _estimate_lip_gloss(target_rgb)
         ids, peak = [], []
         face_overlay.set_overlay(None, mode='over')
         c0 = proj.capture(x, [parent], seed, '0% 无贴图', z, abmx30=ab_use, appear=ap_use, overlay=None, eye_under=eu_rec, brow_under=bu_rec, headscale=hs)
@@ -432,7 +530,16 @@ def run_overlay_stage(proj, weights=None):
         for idx_p, (lbl, ov_rec) in enumerate(ov_recs):
             proj.check()
             proj.report(f'V3 分区贴图 · 正在带发实拍 {idx_p + 1} / {len(ov_recs)}')
-            cid = proj.capture(x, [parent], seed, lbl, z, abmx30=ab_use, appear=ap_lip, overlay=ov_rec, eye_under=eu_rec, brow_under=bu_rec, headscale=hs)
+            ap_ov = dict(ap_use, lipGloss=est_gloss)
+            if float(ov_rec.get('lip', 0.0)) > 0.20 and 'lipColor' in ap_ov:
+                lc = list(ap_ov['lipColor'])
+                lc[3] = round(float(np.clip(lc[3] * 0.35, 0.10, 0.32)), 3)
+                ap_ov['lipColor'] = lc
+            if float(ov_rec.get('brow', 0.0)) > 0.15 and 'eyebrowColor' in ap_ov:
+                bc = list(ap_ov['eyebrowColor'])
+                bc[3] = round(float(max(0.25, bc[3] * 0.48)), 3)
+                ap_ov['eyebrowColor'] = bc
+            cid = proj.capture(x, [parent], seed, lbl, z, abmx30=ab_use, appear=ap_ov, overlay=ov_rec, eye_under=eu_rec, brow_under=bu_rec, headscale=hs)
             sc = v3_scoring.decomposed_scores(target_rgb, image(proj.folder / f'{cid}.png'), hair_prof)
             ok, why = v3_scoring.guardrail_accept(sc0, sc, freeze_bones=True)
             proj.item(cid)['v3Scores'] = sc
@@ -542,6 +649,8 @@ def run_auto_pipeline(proj, toggles=None, weights=None):
         run_brows_stage(proj)
     if tg.get('soft_tissue', True) and 'soft_tissue' not in done_stages:
         run_soft_tissue_stage(proj)
+    if 'proportion_guard' not in done_stages:
+        run_proportion_guard_fix(proj)
     pure_cid = proj.current['selected'][0]
     ov_cid = pure_cid
     if tg.get('overlay', True) and 'overlay' not in done_stages:

@@ -12,7 +12,39 @@ def capture(name):
     request('capture',name,0,.5,0,19,9)
     return WORK/(name+'.png')
 
+def capture_verified(name,yaw=0.0,pitch=0.0,retries=2):
+    """Capture portrait and guard against accidental HS2 blink frames using eye aspect ratio."""
+    from .vision import detectors,image
+    best_p=None
+    best_ear=-1.0
+    det=detectors()[1]
+    for k in range(max(1,int(retries)+1)):
+        request('capture',name,0,.5,0,19,9,yaw,pitch)
+        p=WORK/(name+'.png')
+        ear=0.35
+        try:
+            rgb=image(p)
+            res=det.process(rgb).multi_face_landmarks or []
+            if res:
+                pts=np.array([(lm.x*512.0,lm.y*512.0) for lm in res[0].landmark],dtype=np.float32)
+                ear_l=abs(float(pts[145,1]-pts[159,1]))/max(float(np.linalg.norm(pts[133]-pts[33])),8.0)
+                ear_r=abs(float(pts[374,1]-pts[386,1]))/max(float(np.linalg.norm(pts[263]-pts[362])),8.0)
+                ear=0.5*(ear_l+ear_r)
+        except Exception:
+            ear=0.35
+        if ear>best_ear:
+            best_ear=ear
+            best_p=p
+        if ear>=0.23 or k>=int(retries):
+            return best_p
+        time.sleep(0.25)
+        request('pose','lock')
+        time.sleep(0.15)
+    return best_p
+
 def capture_angle(name,yaw=0.0,pitch=0.0):
+    if abs(float(yaw))<35.0:
+        return capture_verified(name,yaw=yaw,pitch=pitch)
     request('capture',name,0,.5,0,19,9,yaw,pitch)
     return WORK/(name+'.png')
 

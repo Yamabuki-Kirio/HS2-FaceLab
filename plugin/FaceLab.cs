@@ -61,18 +61,29 @@ public sealed partial class FaceLab : BaseUnityPlugin {
     }
     Action restore;
     bool customEyesState = false;
+    static readonly MethodInfo FbsLateUpdate = typeof(FaceBlendShape).GetMethod("OnLateUpdate", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
     void Unlock(){customEyesState=false;if(restore!=null){var f=restore;restore=null;f();}var c=MakerAPI.InsideAndLoaded?MakerAPI.GetCharacterControl():null;if(c!=null)RestoreClothes(c);}
-    void ForceEyesOpen(ChaControl c){
+    void ForceEyesOpen(ChaControl c, bool flush = true){
         c.ChangeEyesPtn(0,false);
         c.ChangeEyesBlinkFlag(false);
         c.ChangeEyesOpenMax(1f);
         if(c.fbsCtrl!=null && c.fbsCtrl.BlinkCtrl!=null){
             c.fbsCtrl.BlinkCtrl.SetForceOpen();
             c.fbsCtrl.BlinkCtrl.SetFixedFlags(1);
+            c.fbsCtrl.BlinkCtrl.CalcBlink();
         }
         if(c.eyesCtrl!=null){
             c.eyesCtrl.SetOpenRateForce(1f);
             c.eyesCtrl.CalcBlend(1f);
+        }
+        if(flush && c.fbsCtrl!=null && FbsLateUpdate!=null){
+            FbsLateUpdate.Invoke(c.fbsCtrl, null);
+        }
+    }
+    void LateUpdate(){
+        if(restore!=null && !customEyesState){
+            var c=MakerAPI.InsideAndLoaded?MakerAPI.GetCharacterControl():null;
+            if(c!=null)ForceEyesOpen(c, false);
         }
     }
     string EyesState(ChaControl c,string[] args){
@@ -114,6 +125,7 @@ public sealed partial class FaceLab : BaseUnityPlugin {
             case "faceoverlay":return FaceOverlay(c,args);
             case "overlaytpl":return OverlayDump(c,args);
             case "headscale":return HeadScale(c,args);
+            case "faceshift":return FaceShift(c,args);
             case "eyesstate":return EyesState(c,args);
             case "bodyread":return BodyValues(c);
             case "bodyapply":return BodyApply(c,args);

@@ -16,10 +16,10 @@ _GUARD_KEYS = (
     'mid_third', 'lower_third', 'intercanthal', 'eye_width',
     'face_width_in_eyes', 'eye_to_chin', 'eye_to_mouth',
 )
-_HAIRLINE_KEYS = ('visible_upper_third', 'fh_w_055', 'fh_w_070', 'fh_w_085', 'fh_asym', 'brow_tail_vis')
+_HAIRLINE_KEYS = ('visible_upper_third', 'fh_area', 'fh_taper', 'fh_w_055', 'fh_w_070', 'fh_w_085', 'fh_asym', 'brow_tail_vis')
 _SOFT_KEYS = ('chin_roundness', 'cheek_fullness')
-_SHADING_KEYS = ('undereye_luma_gap', 'midface_local_contrast', 'nose_bridge_contrast', 'lip_edge_sharpness')
-_EYE_KEYS = ('iris_aperture_ratio', 'upper_lid_iris_cov', 'iris_vert_offset', 'sclera_luma', 'lash_edge_strength')
+_SHADING_KEYS = ('undereye_luma_gap', 'undereye_a_gap', 'midface_local_contrast', 'nose_bridge_contrast', 'lip_edge_sharpness')
+_EYE_KEYS = ('iris_aperture_ratio', 'upper_lid_iris_cov', 'iris_vert_offset', 'sclera_luma', 'lash_edge_strength', 'eye_area', 'dark_iris_area')
 
 ALL_METRIC_KEYS = _HAIRLINE_KEYS + _GUARD_KEYS + _SOFT_KEYS + _SHADING_KEYS + _EYE_KEYS
 
@@ -41,32 +41,35 @@ def _chain_x_at_y(pts_chain, target_y):
 
 def _forehead_widths_and_hairline(lab, hair_mask, valid_mask, oval_mask, skin_lab, eye_y, mid_x, brow_avg_y, ipd, valid_top_y):
     h, w = lab.shape[:2]
-    # Use un-dilated skin test inside face oval while rejecting dark bang strands
+    # Use clean inner-face skin color across the full upper forehead (not masked by outer hair_mask)
     l_diff = np.abs(lab[..., 0] - float(skin_lab[0]))
     ab_diff = np.hypot(lab[..., 1] - float(skin_lab[1]), lab[..., 2] - float(skin_lab[2]))
-    bang_dark = (oval_mask > 0) & (lab[..., 0] < float(skin_lab[0]) - 26.0)
-    raw_skin = valid_mask & (l_diff < 46.0) & (ab_diff < 28.0) & (lab[..., 0] > float(skin_lab[0]) - 34.0)
-    fh_skin = np.where(oval_mask > 0, raw_skin & (~bang_dark), raw_skin & (~hair_mask))
+    fh_skin = valid_mask & (l_diff < 42.0) & (ab_diff < 24.0) & (lab[..., 0] > float(skin_lab[0]) - 28.0)
 
-    # Scan upward from just above brows in central forehead band to locate true visible hairline.
-    # Require >= 22% exposed skin across the band so 1-2 wispy center strands don't block detection.
+    # Scan upward from just above brows in central forehead band, bridging thin wispy gaps (<= 9 rows)
     bx0 = max(0, int(round(mid_x - 0.35 * ipd)))
     bx1 = min(w, int(round(mid_x + 0.35 * ipd)) + 1)
     y_start = max(valid_top_y, int(round(brow_avg_y)) - 4)
-    y_min = max(valid_top_y, int(round(eye_y - 1.85 * ipd)))
+    y_min = max(valid_top_y, int(round(eye_y - 1.75 * ipd)))
 
     band_frac = fh_skin[:, bx0:bx1].mean(axis=1)
     best_y = y_start
     gap = 0
     for yy in range(y_start, y_min - 1, -1):
-        if band_frac[yy] >= 0.22:
+        if band_frac[yy] >= 0.16:
             best_y = yy
             gap = 0
         else:
             gap += 1
-            if gap >= 5:
+            if gap >= 10:
                 break
     visible_hairline_y = float(best_y)
+
+    fy0 = max(valid_top_y, int(round(brow_avg_y - 1.20 * ipd)))
+    fy1 = max(fy0 + 1, int(round(brow_avg_y)))
+    fx0 = max(0, int(round(mid_x - 0.75 * ipd)))
+    fx1 = min(w, int(round(mid_x + 0.75 * ipd)))
+    fh_area = float(fh_skin[fy0:fy1, fx0:fx1].mean()) if (fy1 > fy0 and fx1 > fx0) else 0.0
 
     # Measure total contiguous forehead skin width between outer hair/temple walls at 0.55, 0.70, 0.85 IPD.
     x_lo = max(0, int(round(mid_x - 1.15 * ipd)))
@@ -115,7 +118,8 @@ def _forehead_widths_and_hairline(lab, hair_mask, valid_mask, oval_mask, skin_la
         widths.append(float(np.mean([p[0] for p in pairs])) if pairs else 0.0)
         asyms.append(float(np.mean([p[1] for p in pairs])) if pairs else 0.0)
 
-    return visible_hairline_y, widths[0], widths[1], widths[2], (float(np.mean(asyms)) if asyms else 0.0)
+    fh_taper = (widths[1] + widths[2]) / max(2.0 * widths[0], 0.30)
+    return visible_hairline_y, widths[0], widths[1], widths[2], (float(np.mean(asyms)) if asyms else 0.0), fh_area, fh_taper
 
 
 def extract_visual_profile(rgb, align_cache=None):
@@ -147,7 +151,7 @@ def extract_visual_profile(rgb, align_cache=None):
     crown_top_y = int(ys_h.min()) if len(ys_h) else valid_top_y
     crown_cropped = bool(crown_top_y <= valid_top_y + 4)
 
-    vis_hl_y, fh_w_055, fh_w_070, fh_w_085, fh_asym = _forehead_widths_and_hairline(
+    vis_hl_y, fh_w_055, fh_w_070, fh_w_085, fh_asym, fh_area, fh_taper = _forehead_widths_and_hairline(
         lab, hair_mask, valid_mask, oval_mask, skin_lab, eye_y, mid_x, brow_avg_y, ipd, valid_top_y,
     )
     visible_upper_third = max(0.05, (brow_avg_y - vis_hl_y) / ipd)
@@ -190,20 +194,27 @@ def extract_visual_profile(rgb, align_cache=None):
         / face_w_px
     )
 
-    # Local shading & contrast in CIE L* [0..100]
+    # Local shading & redness contrast in CIE L* [0..100] and OpenCV a* [0..255]
     L_cie = lab[..., 0] / 2.55
     ue_vals, ck_vals = [], []
+    ue_a_vals, ck_a_vals = [], []
     for idx in (111, 117, 118, 340, 346, 347):
         x, y = int(round(pts_w[idx, 0])), int(round(pts_w[idx, 1]))
         if 3 <= x < w - 3 and 3 <= y < h - 3 and valid_mask[y, x]:
             ue_vals.append(L_cie[y - 2:y + 3, x - 2:x + 3].reshape(-1))
+            ue_a_vals.append(lab[y - 2:y + 3, x - 2:x + 3, 1].reshape(-1))
     for idx in (205, 50, 425, 280):
         x, y = int(round(pts_w[idx, 0])), int(round(pts_w[idx, 1]))
         if 4 <= x < w - 4 and 4 <= y < h - 4 and valid_mask[y, x]:
             ck_vals.append(L_cie[y - 3:y + 4, x - 3:x + 4].reshape(-1))
+            ck_a_vals.append(lab[y - 3:y + 4, x - 3:x + 4, 1].reshape(-1))
     undereye_luma_gap = (
         max(-5.0, float(np.median(np.concatenate(ck_vals)) - np.median(np.concatenate(ue_vals))))
         if (ue_vals and ck_vals) else 0.0
+    )
+    undereye_a_gap = (
+        max(-4.0, float(np.median(np.concatenate(ue_a_vals)) - np.median(np.concatenate(ck_a_vals))))
+        if (ue_a_vals and ck_a_vals) else 0.0
     )
 
     yy_g, xx_g = np.mgrid[0:h, 0:w]
@@ -223,7 +234,7 @@ def extract_visual_profile(rgb, align_cache=None):
         & (np.abs(xx_g - mid_x) <= 0.88 * ipd)
     )
     cheek_hair_occ = (
-        float((hair_mask | (lab[..., 0] < float(skin_lab[0]) - 36.0))[cheek_occ_zone].mean())
+        float((hair_mask | (lab[..., 0] < min(130.0, float(skin_lab[0]) - 72.0)))[cheek_occ_zone].mean())
         if np.any(cheek_occ_zone) else 0.0
     )
     hp_L = np.abs(L_cie - cv2.GaussianBlur(L_cie, (0, 0), 9.0))
@@ -254,7 +265,8 @@ def extract_visual_profile(rgb, align_cache=None):
         (468, 469, 471, 33, 133, 159, 145, _LEFT_EYE_POLY, _LEFT_LASH),
         (473, 474, 476, 362, 263, 386, 374, _RIGHT_EYE_POLY, _RIGHT_LASH),
     ]
-    ap_ratios, covs, v_offs, sc_lumas, lash_strs = [], [], [], [], []
+    ap_ratios, covs, v_offs, sc_lumas, lash_strs, eye_areas, dark_irises = [], [], [], [], [], [], []
+    gray_w = cv2.cvtColor(warped, cv2.COLOR_RGB2GRAY)
     cheek_L_med = float(np.median(np.concatenate(ck_vals))) if ck_vals else 70.0
     for c_i, e1, e2, c_in, c_out, u_lid, l_lid, poly_idx, lash_idx in specs:
         cx_e, cy_e = float(pts_w[c_i, 0]), float(pts_w[c_i, 1])
@@ -265,6 +277,11 @@ def extract_visual_profile(rgb, align_cache=None):
         covs.append(cov)
         mid_ly = 0.5 * (float(pts_w[u_lid, 1]) + float(pts_w[l_lid, 1]))
         v_offs.append((cy_e - mid_ly) / eh)
+        eye_poly_full = np.round(pts_w[poly_idx]).astype(np.int32)
+        eye_areas.append(float(cv2.contourArea(eye_poly_full)) / (ipd * ipd))
+        em_full = np.zeros((h, w), dtype=np.uint8)
+        cv2.fillPoly(em_full, [eye_poly_full], 1)
+        dark_irises.append(float(((em_full > 0) & (gray_w < 85)).sum()) / (ipd * ipd))
 
         ex0, ex1 = max(0, int(cx_e - rad * 1.4)), min(w, int(cx_e + rad * 1.4) + 1)
         ey0, ey1 = max(0, int(cy_e - rad * 1.4)), min(h, int(cy_e + rad * 1.4) + 1)
@@ -295,6 +312,8 @@ def extract_visual_profile(rgb, align_cache=None):
         visible_hairline_y=round(vis_hl_y, 2),
         visible_upper_third=round(float(visible_upper_third), 4),
         visible_hairline_above_eye=round(float(visible_hairline_above_eye), 4),
+        fh_area=round(float(fh_area), 4),
+        fh_taper=round(float(fh_taper), 4),
         fh_w_055=round(float(fh_w_055), 4),
         fh_w_070=round(float(fh_w_070), 4),
         fh_w_085=round(float(fh_w_085), 4),
@@ -310,6 +329,7 @@ def extract_visual_profile(rgb, align_cache=None):
         chin_roundness=round(float(chin_roundness), 4),
         cheek_fullness=round(float(cheek_fullness), 4),
         undereye_luma_gap=round(float(undereye_luma_gap), 4),
+        undereye_a_gap=round(float(undereye_a_gap), 4),
         midface_local_contrast=round(float(midface_local_contrast), 4),
         nose_bridge_contrast=round(float(nose_bridge_contrast), 4),
         lip_edge_sharpness=round(float(lip_edge_sharpness), 4),
@@ -318,6 +338,8 @@ def extract_visual_profile(rgb, align_cache=None):
         iris_vert_offset=round(float(np.mean(v_offs)) if v_offs else -0.05, 4),
         sclera_luma=round(float(np.mean(sc_lumas)) if sc_lumas else 185.0, 2),
         lash_edge_strength=round(float(np.mean(lash_strs)) if lash_strs else 0.45, 4),
+        eye_area=round(float(np.mean(eye_areas)) if eye_areas else 0.054, 4),
+        dark_iris_area=round(float(np.mean(dark_irises)) if dark_irises else 0.030, 4),
         cheek_hair_occ=round(float(cheek_hair_occ), 4),
     )
 
@@ -333,12 +355,14 @@ def compare_visual_profiles(target_prof, cand_prof):
         return max(0.0, 1.0 - abs(deltas.get(key, 0.0)) / float(scale))
 
     hairline_score = (
-        0.32 * _s('visible_upper_third', 0.35)
-        + 0.16 * _s('fh_w_055', 0.55)
-        + 0.16 * _s('fh_w_070', 0.55)
-        + 0.13 * _s('fh_w_085', 0.55)
-        + 0.15 * _s('fh_asym', 0.25)
-        + 0.08 * _s('brow_tail_vis', 0.45)
+        0.26 * _s('visible_upper_third', 0.35)
+        + 0.14 * _s('fh_area', 0.28)
+        + 0.12 * _s('fh_taper', 0.45)
+        + 0.12 * _s('fh_w_055', 0.55)
+        + 0.12 * _s('fh_w_070', 0.55)
+        + 0.10 * _s('fh_w_085', 0.55)
+        + 0.08 * _s('fh_asym', 0.25)
+        + 0.06 * _s('brow_tail_vis', 0.45)
     )
     proportion_guard_score = (
         0.22 * _s('mid_third', 0.12)
@@ -350,17 +374,20 @@ def compare_visual_profiles(target_prof, cand_prof):
     )
     soft_tissue_score = 0.55 * _s('chin_roundness', 0.10) + 0.45 * _s('cheek_fullness', 0.08)
     shading_score = (
-        0.35 * _s('undereye_luma_gap', 7.0)
-        + 0.25 * _s('midface_local_contrast', 2.2)
-        + 0.22 * _s('nose_bridge_contrast', 8.0)
-        + 0.18 * _s('lip_edge_sharpness', 3.0)
+        0.28 * _s('undereye_luma_gap', 7.0)
+        + 0.18 * _s('undereye_a_gap', 5.0)
+        + 0.20 * _s('midface_local_contrast', 2.2)
+        + 0.18 * _s('nose_bridge_contrast', 8.0)
+        + 0.16 * _s('lip_edge_sharpness', 3.0)
     )
     eye_detail_score = (
-        0.26 * _s('iris_aperture_ratio', 0.35)
-        + 0.24 * _s('upper_lid_iris_cov', 0.18)
-        + 0.20 * _s('iris_vert_offset', 0.15)
-        + 0.12 * _s('sclera_luma', 45.0)
-        + 0.18 * _s('lash_edge_strength', 0.25)
+        0.22 * _s('iris_aperture_ratio', 0.35)
+        + 0.20 * _s('upper_lid_iris_cov', 0.18)
+        + 0.16 * _s('iris_vert_offset', 0.15)
+        + 0.10 * _s('sclera_luma', 45.0)
+        + 0.14 * _s('lash_edge_strength', 0.25)
+        + 0.10 * _s('eye_area', 0.015)
+        + 0.08 * _s('dark_iris_area', 0.012)
     )
     overall = (
         0.28 * hairline_score
@@ -380,15 +407,20 @@ def compare_visual_profiles(target_prof, cand_prof):
 
     tols = [
         ('visible_upper_third', 0.08, '可见上庭'),
+        ('fh_area', 0.09, '额露面积'),
+        ('fh_taper', 0.18, '发际收窄比'),
         ('fh_w_055', 0.18, '额宽0.55'),
         ('fh_w_070', 0.18, '额宽0.70'),
         ('fh_w_085', 0.18, '额宽0.85'),
         ('chin_roundness', 0.030, '下巴圆度'),
         ('cheek_fullness', 0.025, '面颊饱满度'),
         ('undereye_luma_gap', 2.0, '眼下暗差'),
+        ('undereye_a_gap', 1.8, '眼下偏红'),
         ('nose_bridge_contrast', 2.5, '鼻梁对比'),
         ('upper_lid_iris_cov', 0.06, '上睑遮瞳'),
         ('lash_edge_strength', 0.10, '睫毛边缘'),
+        ('eye_area', 0.006, '眼裂面积'),
+        ('dark_iris_area', 0.005, '黑瞳面积'),
     ]
     diags = []
     for k, tol, label in tols:

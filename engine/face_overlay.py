@@ -564,7 +564,7 @@ def _build_regional_alpha(h, w, pr, base_mask, skin_opacity=0.72, eye_opacity=0.
     lip_zone = np.zeros((h, w), dtype=np.float32)
     lip_pts = pr[[61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146]]
     cv2.fillPoly(lip_zone, [np.round(lip_pts).astype(np.int32)], 1.0)
-    lip_zone = cv2.GaussianBlur(lip_zone, (11, 11), 3.0) * base_mask
+    lip_zone = cv2.GaussianBlur(lip_zone, (15, 15), 4.0) * base_mask
 
     alpha = alpha * (1.0 - eye_zone) + (base_mask * float(eye_opacity)) * eye_zone
     alpha = alpha * (1.0 - lip_zone) + (base_mask * float(lip_opacity)) * lip_zone
@@ -740,14 +740,22 @@ def build_regional_face_overlay(
         skin_roi = roi_eval
     spatial_fb = (base_mask > 0.25).astype(np.float32)
 
-    # Precompute target-driven inverse shading masks (under-eye below aegyo-sal & nasal sides)
+    # Precompute target-driven inverse shading & redness neutralization masks (trough below 卧蚕 + lower-lid margin)
     ue_comp_m = np.zeros((h, w), dtype=np.float32)
     for s_pts in (
         pr[[111, 117, 118, 119, 120, 121]] + np.array([0.0, 9.0], np.float32),
         pr[[340, 346, 347, 348, 349, 350]] + np.array([0.0, 9.0], np.float32),
     ):
         cv2.polylines(ue_comp_m, [np.round(s_pts).astype(np.int32)], False, 1.0, thickness=6)
-    ue_comp_m = cv2.GaussianBlur(ue_comp_m, (15, 15), 4.5) * (1.0 - 0.75 * aeg_str)
+    ue_comp_m = cv2.GaussianBlur(ue_comp_m, (15, 15), 4.5) * (1.0 - 0.55 * aeg_str)
+
+    ue_margin_m = np.zeros((h, w), dtype=np.float32)
+    for s_pts in (
+        pr[[144, 145, 153, 154, 118, 119]] + np.array([0.0, 4.0], np.float32),
+        pr[[373, 374, 380, 381, 347, 348]] + np.array([0.0, 4.0], np.float32),
+    ):
+        cv2.polylines(ue_margin_m, [np.round(s_pts).astype(np.int32)], False, 1.0, thickness=5)
+    ue_margin_m = cv2.GaussianBlur(ue_margin_m, (13, 13), 3.8)
 
     nose_side_m = np.zeros((h, w), dtype=np.float32)
     ipd_pr = max(20.0, float(np.linalg.norm(pr[473] - pr[468])))
@@ -787,19 +795,23 @@ def build_regional_face_overlay(
         db_glob = float(np.clip(0.65 * d_glob[2], -10.0, 10.0))
         dL_sp = np.clip(0.30 * cv2.GaussianBlur(err_lab[..., 0], (0, 0), 14.0), -6.0, 6.0) * spatial_fb * (1.0 - 0.75 * feat_keep)
 
-        # Render-aware adaptive inverse shading lift strictly for excess 3D under-eye / nose-wall shadow over target
+        # Render-aware adaptive inverse shading & redness lift for excess 3D under-eye / nose-wall shadow over target
         dL_inv = 0.0
+        da_inv = 0.0
         if t_vp is not None:
             try:
                 r_vp = visual_audit.extract_visual_profile(np.round(np.clip(R_k, 0.0, 255.0)).astype(np.uint8))
                 ex_ue = max(0.0, float(r_vp['undereye_luma_gap']) - float(t_vp['undereye_luma_gap']) - 0.8)
                 ex_nb = max(0.0, float(r_vp['nose_bridge_contrast']) - float(t_vp['nose_bridge_contrast']) - 1.5)
+                ex_ue_a = max(0.0, float(r_vp.get('undereye_a_gap', 0.0)) - float(t_vp.get('undereye_a_gap', 0.0)) - 1.0)
                 dL_inv = min(10.0, ex_ue * 1.15) * ue_comp_m + min(8.0, ex_nb * 0.85) * nose_side_m
+                da_inv = min(8.0, ex_ue_a * 0.65) * ue_margin_m
             except Exception:
                 dL_inv = 0.0
+                da_inv = 0.0
 
         src_lab[..., 0] = np.clip(src_lab[..., 0] * l_mult + dL_sp + dL_inv, 8.0, 245.0)
-        src_lab[..., 1] = np.clip(src_lab[..., 1] + da_glob * (0.4 + 0.6 * eff_alpha), 90.0, 175.0)
+        src_lab[..., 1] = np.clip(src_lab[..., 1] + da_glob * (0.4 + 0.6 * eff_alpha) - da_inv, 90.0, 175.0)
         src_lab[..., 2] = np.clip(src_lab[..., 2] + db_glob * (0.4 + 0.6 * eff_alpha), 95.0, 185.0)
     else:
         src_u8 = cv2.cvtColor(np.round(np.clip(src_lab, 0.0, 255.0)).astype(np.uint8), cv2.COLOR_LAB2RGB)
